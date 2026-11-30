@@ -77,6 +77,49 @@ from setlist import (SetlistFormatError, display_rows, display_summary,
                      setlist_to_clip_tracks)
 from setlist import _guess_artist_title
 
+
+class _NativeRateCallback:
+    """Streaming band-limited conversion at the output device boundary.
+
+    Engine callbacks still see their original sample clock, including cue
+    routing and WAV recording. Rational phase and FIR history survive
+    arbitrary hardware block sizes; no block-local stretching or drift.
+    """
+    def __init__(self, callback, source_rate, device_rate, channels):
+        if not 0 < device_rate < source_rate:
+            raise ValueError('expected a lower positive device rate')
+        self.callback = callback
+        self.channels = channels
+        gcd = math.gcd(source_rate, device_rate)
+        self.step = source_rate // gcd
+        self.den = device_rate // gcd
+        self.phase = 0
+        self.taps = 64
+        self.history = np.zeros((self.taps - 1, channels), np.float32)
+        offsets = np.arange(self.taps) - (self.taps - 1)
+        frac = np.arange(self.den)[:, None] / self.den
+        cutoff = 0.90 * device_rate / source_rate
+        kernel = (cutoff * np.sinc(cutoff * (
+            offsets[None, :] + (self.taps - 1) / 2 - frac))
+            * np.hamming(self.taps)[None, :])
+        self.kernel = (kernel / kernel.sum(axis=1, keepdims=True)
+                       ).astype(np.float32)
+        self.offsets = np.arange(self.taps)
+
+    def __call__(self, outdata, frames, time_info, status):
+        if frames == 0:
+            return
+        positions = self.phase + np.arange(frames) * self.step
+        end = self.phase + frames * self.step
+        count, self.phase = divmod(end, self.den)
+        block = np.empty((count, self.channels), np.float32)
+        self.callback(block, count, time_info, status)
+        data = np.concatenate((self.history, block), axis=0)
+        indices = positions[:, None] // self.den + self.offsets
+        weights = self.kernel[positions % self.den]
+        outdata[:] = np.einsum('ntc,nt->nc', data[indices], weights)
+        self.history = data[-(self.taps - 1):].copy()
+
 # ---------------------------------------------------------------------------
 # UI palette — rekordbox-style dark theme (second pass, 2026-11-26).
 # Ground truth is now the user's OWN rekordbox screenshot (PERFORMANCE,
@@ -2464,21 +2507,74 @@ class Window(QMainWindow):
                                                   self.setlist_data))
                 self._render_deck_key(deck, track)
     def _open_stream(self, device, extra, channels=2, callback=None):
-        # Pass 23: the block size stays 512 frames — the top of
-        # the stable 256-512 range for the DDJ-RB's ASIO driver at
-        # 44.1/48 kHz — and latency='low' asks PortAudio for the
-        # device's own suggested low latency rather than a fixed
-        # guess. (Underruns are what the user hears as ぶつぶつ.)
-        # Pass 37: channels/callback are parameters now — a 4ch
-        # stream carries master + cue in one callback, and the
-        # paired topology runs a second stream for the cue pair.
+        # DDJ-RB's native clock is 44.1 kHz. Keep the engine and its
+        # journal/WAV recorder at RATE; convert only at the device boundary.
+        cb = callback or self.callback
         kwargs = dict(samplerate=RATE, channels=channels, blocksize=512,
-            latency='low', dtype='float32', device=device,
-            callback=callback or self.callback)
-        if extra is not None: kwargs['extra_settings'] = extra
-        stream = sd.OutputStream(**kwargs)
-        stream.start()
-        return stream
+                      latency='low', dtype='float32', device=device,
+                      callback=cb)
+        if extra is not None:
+            kwargs['extra_settings'] = extra
+        is_rb_asio = False
+        if device is not None:
+            try:
+                info = sd.query_devices(device)
+                host = sd.query_hostapis()[info['hostapi']]['name']
+                is_rb_asio = ('ASIO' in host
+                              and rb_name_match(info['name'], host))
+            except Exception:
+                pass
+        if not is_rb_asio:
+            variants = [kwargs]
+        else:
+            variants = []
+            # A host-selected block size avoids imposing an unsupported
+            # ASIO buffer size. Explicit channel selectors preserve the
+            # master (0/1) and phones (2/3) routing.
+            selectors = getattr(sd, 'AsioSettings', None)
+            settings = []
+            if selectors is not None:
+                try:
+                    settings.append(selectors(channel_selectors=list(
+                        range(channels))))
+                except Exception:
+                    pass
+            settings.append(None)
+            for rate in dict.fromkeys((44100, RATE)):
+                for blocksize, latency in ((0, 'low'), (0, 'high'),
+                                           (512, 'low')):
+                    for setting in settings:
+                        options = dict(kwargs, samplerate=rate,
+                                       blocksize=blocksize, latency=latency)
+                        if rate != RATE:
+                            options['callback'] = _NativeRateCallback(
+                                cb, RATE, rate, channels)
+                        if setting is not None:
+                            options['extra_settings'] = setting
+                        else:
+                            options.pop('extra_settings', None)
+                        variants.append(options)
+        errors = []
+        for options in variants:
+            stream = None
+            try:
+                stream = sd.OutputStream(**options)
+                stream.start()
+                return stream
+            except Exception as error:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                if not is_rb_asio:
+                    raise
+                errors.append(f"{options['samplerate']}Hz/"
+                              f"block={options['blocksize']}/"
+                              f"{options['latency']}/"
+                              f"selectors={'extra_settings' in options}: "
+                              f"{error}")
+        raise RuntimeError('DDJ-RB ASIO: ' + ' | '.join(errors))
 
     def _close_streams(self):
         """Stop and close every open stream (master + cue)."""
@@ -2548,6 +2644,21 @@ class Window(QMainWindow):
             modes = wasapi_modes()
         else:
             modes = [(None, False)]
+        # Explicit DDJ-RB ASIO is a request for the hardware, not
+        # the PC speakers. Try the independent cue path before stereo.
+        if device is not None and 'ASIO' in hostapi_name:
+            info = sd.query_devices(device)
+            if rb_name_match(info['name'], hostapi_name):
+                rb_plans = []
+                if info['max_output_channels'] >= 4:
+                    rb_plans.append(dict(kind='single4',
+                        jobs=[('master', device, 4, self.callback_cue4)],
+                        modes=modes, hostapi=hostapi_name, device=device))
+                if info['max_output_channels'] >= 2:
+                    rb_plans.append(dict(kind='master_only',
+                        jobs=[('master', device, 2, self.callback)],
+                        modes=modes, hostapi=hostapi_name, device=device))
+                return rb_plans
         return [dict(kind='explicit',
                      jobs=[('master', device, 2, self.callback)],
                      modes=modes, hostapi=hostapi_name,
@@ -2631,6 +2742,10 @@ class Window(QMainWindow):
                         plan_ok = False
                         break
                     record['ok'] = True
+                    record['sample_rate'] = getattr(
+                        streams[role], 'samplerate', None)
+                    record['blocksize'] = getattr(
+                        streams[role], 'blocksize', None)
                     attempt_records.append(record)
                 if plan_ok:
                     opened = (plan, streams, exclusive)
