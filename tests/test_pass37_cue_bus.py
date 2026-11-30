@@ -337,3 +337,117 @@ def test_start_audio_master_only_status_is_honest(_qapp, monkeypatch):
         assert win.audio_diag['cue'] is False
     finally:
         win.close()
+
+
+# DDJ-RB ASIO: native 44.1 kHz, explicit four-channel selection,
+# rational conversion and cleanup of failed starts.
+@pytestmark_qt
+def test_rb_native_rate_callback_is_chunk_invariant():
+    def run(chunks):
+        cursor = 0
+        def render(out, frames, time_info, status):
+            nonlocal cursor
+            t = (cursor + np.arange(frames)) / 48000.0
+            out[:, 0] = np.sin(2 * np.pi * 440 * t)
+            out[:, 1] = 0
+            out[:, 2] = 0.25
+            out[:, 3] = -0.25
+            cursor += frames
+        cb = appmod._NativeRateCallback(render, 48000, 44100, 4)
+        blocks = []
+        for frames in chunks:
+            out = np.empty((frames, 4), dtype=np.float32)
+            cb(out, frames, None, None)
+            blocks.append(out)
+        return np.concatenate(blocks), cursor
+    whole, n1 = run([4410])
+    split, n2 = run([17, 256, 511, 1000, 2626])
+    assert n1 == n2 == 4800
+    assert np.allclose(whole, split, atol=1e-6)
+    assert np.allclose(split[:, 1], 0)
+    assert np.allclose(split[100:, 2], 0.25, atol=1e-5)
+    assert np.allclose(split[100:, 3], -0.25, atol=1e-5)
+    # 44 cycles in 0.1 second, independent of callback block sizes.
+    peak = np.argmax(np.abs(np.fft.rfft(split[:, 0])))
+    assert peak == 44
+
+
+@pytestmark_qt
+def test_explicit_rb_asio_uses_native_rate_and_cue(_qapp, monkeypatch):
+    class NativeOnly(_FakeSDTable):
+        @staticmethod
+        def AsioSettings(channel_selectors):
+            return ('asio', tuple(channel_selectors))
+
+        def OutputStream(self, **kwargs):
+            self.calls.append(kwargs)
+            if (kwargs['samplerate'] != 44100
+                    or kwargs['blocksize'] != 0
+                    or kwargs['channels'] != 4):
+                raise RuntimeError('unsupported native format')
+            return _FakeStream()
+
+    fake = NativeOnly([_device('Speakers', 0),
+                       _device('DDJ-RB ASIO', 2, channels=4)])
+    win = _window_with(fake, monkeypatch)
+    try:
+        win.devices.addItem('DDJ-RB ASIO test', 1)
+        win.devices.setCurrentIndex(win.devices.count() - 1)
+        win.start_audio()
+        assert win._cue_live and win.audio_mode == 'single4'
+        assert fake.calls[0]['device'] == 1
+        assert fake.calls[0]['samplerate'] == 44100
+        assert fake.calls[0]['extra_settings'] == ('asio', (0, 1, 2, 3))
+        assert isinstance(fake.calls[0]['callback'],
+                          appmod._NativeRateCallback)
+    finally:
+        win.close()
+
+
+@pytestmark_qt
+def test_rb_asio_failed_start_releases_stream_before_retry(_qapp, monkeypatch):
+    class FailedStart(_FakeStream):
+        closed = False
+        def start(self):
+            raise RuntimeError('unsupported buffer')
+        def close(self):
+            self.closed = True
+
+    class RetrySD(_FakeSDTable):
+        def __init__(self, devices):
+            super().__init__(devices)
+            self.failed = FailedStart()
+        def OutputStream(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                return self.failed
+            assert self.failed.closed
+            return _FakeStream()
+
+    fake = RetrySD([_device('DDJ-RB ASIO', 2, channels=4)])
+    win = _window_with(fake, monkeypatch)
+    try:
+        win.start_audio()
+        assert fake.failed.closed
+        assert win.stream is not None and win._cue_live
+    finally:
+        win.close()
+
+
+@pytestmark_qt
+def test_explicit_rb_asio_does_not_silently_use_pc_speakers(
+        _qapp, monkeypatch):
+    fake = _FakeSDTable([_device('Speakers', 0),
+                         _device('DDJ-RB ASIO', 2, channels=4)],
+                        fail_devices={1})
+    win = _window_with(fake, monkeypatch)
+    try:
+        win.devices.addItem('DDJ-RB ASIO test', 1)
+        win.devices.setCurrentIndex(win.devices.count() - 1)
+        win.start_audio()
+        assert win.stream is None
+        assert win.audio_diag['outcome'] == 'silent'
+        assert fake.calls and all(c['device'] == 1 for c in fake.calls)
+        assert 'DDJ-RB ASIO' in win.audio_diag['attempts'][0]['error']
+    finally:
+        win.close()
