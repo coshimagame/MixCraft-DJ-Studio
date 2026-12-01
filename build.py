@@ -1,10 +1,19 @@
 """Build with a controlled PATH so unrelated application DLLs cannot leak in."""
 import os
+import importlib
 from pathlib import Path
 import subprocess
 import sys
 
 root=Path(__file__).resolve().parent
+# PyInstaller reports missing hidden imports but can still exit successfully.
+# Such an exe plays audio yet silently loses the user's hardware controls.
+for module in ('mido.backends.rtmidi', 'rtmidi'):
+    try:
+        importlib.import_module(module)
+    except ImportError as exc:
+        raise SystemExit(f'MIDI build dependency missing: {module}. '
+                         'Install requirements.txt before building.') from exc
 env=os.environ.copy()
 if sys.platform=='win32':
     windows=Path(os.environ.get('SystemRoot',r'C:\Windows'))

@@ -1,5 +1,7 @@
 # MUSE引き継ぎ — MixAble 音声 / Live修復
 
+最終更新: 2026-12-02。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
+
 ユーザーの願いは「MixAbleで本番のDJプレイを行い、フェーダーや5つのノブの
 動きごと保存して、Liveで失敗した場所を後から直す」こと。見た目の刷新より
 無音・ヘッドホン・操作データの欠落を優先した。USER_INTENT.mdの製品名、
@@ -38,8 +40,15 @@ DDJ-RB中心の操作、液晶色、ノブ構成は維持している。
 ## ASIOの確認
 
 土台ブランチには既にDDJ-RBのネイティブ44.1kHz・4ch・チャンネル指定と
-48kHzエンジンからの変換がある。これを含むWindows版を再ビルドする。
+48kHzエンジンからの変換がある。これを含むWindows版を再ビルドした。
 古いexeを起動し続けると修正は反映されない。
+
+配布検証でローカルvenvのmido/python-rtmidi欠落も発見した。PyInstallerは
+hidden importエラーを出しながら終了コード0にできてしまう。build.pyに
+MIDI依存のimport検査を追加し、requirements.txtの指定版を導入して再ビルドした。
+配布のsmoke.jsonでASIOとmidi_availableの両方を見る。MIDI依存のライセンスも同梱する。
+Python 3.12.16の分離環境を作成。CIも3.12へ統一し、ASIOとMIDIの組み込みを検査する。
+3.14でpython-rtmidi 1.5.8を使うとWindows wheelが無くC++コンパイラを要求されたため。
 
 実DDJ-RBで44.1kHz/4chを開き、アプリのcallback_cue4へ異なる低レベル信号を通した。
 Master 1/2は220Hz、Cue 3/4は440Hz。Bのチャンネルフェーダー0、クロスA端でも
@@ -52,16 +61,19 @@ Live等の別アプリがASIOを使用中なら閉じてから追試する。
 
 ## テストと追試
 
-- 全体: `python -m pytest -q` → 523 passed / 1 skipped / Qt警告3件。
-- 最終の割当解除追加後: 関連56件成功（test_live10_repair等）。
+- 全体: Python 3.12.16で `python -m pytest -q`。最終件数はTEST_CHECKLIST.mdを参照。
+- skipは旧テストが要求する個人ファイルの別パスが存在しないため。実曲確認は以下で別途実施。
 - 本人のLive 10.1.43保存テンプレートに、本人の1623イベントを再注入。
   Arrangement 2クリップ、Session A/B各1。実LiveでEQ曲線の表示・編集・Undo、
   保存・再読込、再生パラメータと音声メーターを確認。
+- 12月2日、最終版を再読込して再生・メーター・EQ曲線を再確認。
+  テンプレートの古いTransport/CurrentTimeも発見し、出力時に0へ戻し、Loop/Punchを解除。
 - `tests/test_live10_repair.py`: テンポ120→60の秒数と拍数、遅い開始位置、
   5ノブ・master・volume/cross、Warp、同時刻MIDI、PFLの回帰。
 - 実曲・実テンプレート・操作ログはリポジトリへ含めない。
 - ローカル成果物は作業フォルダーの `outputs/repair-2026-12-01/`。
   `MixAble-recovered.als` と `-events.json` が復旧データ。
+  Liveで別名保存した確認用コピーも同じ出力フォルダー内にある。
   `asio-routing-probe.json`、Live画面PNG、ビルド済みアプリも同じ場所に置く。
 
 ## 必ず伝える制限
@@ -78,6 +90,7 @@ Live等の別アプリがASIOを使用中なら閉じてから追試する。
 ## 次の開発項目
 
 1. 実機でCue A/B切替、ヘッドホン音量、マスターを聞き比べる。
+   DDJ-RBの物理フェーダー/5ノブを動かして保存し、Liveの同時刻のカーブも照合する。
 2. 短い同一演奏をMixAble WAVとLiveレンダーで時間・音量・EQ比較する。
 3. Liveで編集した全パラメータをMixAbleへ戻す範囲を明確化し、往復テストを追加。
 4. Live10以外、テンプレート差、90分以上の回復・負荷試験。

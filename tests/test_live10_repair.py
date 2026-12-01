@@ -101,6 +101,27 @@ def test_template_crossfader_does_not_attenuate_baked_mix_again(tmp_path):
         assert track.find('DeviceChain/Mixer/CrossFadeState/Manual').get('Value') == '1'
 
 
+def test_export_starts_before_clips_instead_of_inheriting_template_cursor(tmp_path):
+    base = _write_base(tmp_path)
+    tree = als_writer.load_als(base)
+    transport = ET.SubElement(tree.getroot().find('LiveSet'), 'Transport')
+    ET.SubElement(transport, 'CurrentTime', Value='86483.97')
+    for name in ('LoopOn', 'PunchIn', 'PunchOut'):
+        ET.SubElement(transport, name, Value='true')
+    als_writer.write_als(tree, base)
+    original = base.read_bytes()
+    wav = _make_wav(tmp_path / 'tone.wav')
+    out = tmp_path / 'export.als'
+    perf_als.generate(base, [ev(0, 'load', 0, str(wav)),
+        ev(0, 'play', 0, True), ev(2, 'play', 0, False)], out,
+        set_bpm=120, bpms={str(wav): 120})
+    result = als_writer.load_als(out).find('LiveSet/Transport')
+    assert result.find('CurrentTime').get('Value') == '0'
+    assert all(result.find(name).get('Value') == 'false'
+               for name in ('LoopOn', 'PunchIn', 'PunchOut'))
+    assert base.read_bytes() == original
+
+
 def test_headphone_pfl_works_with_channel_cross_and_master_closed():
     eng = _rig_engine()
     eng.cue_decks = {1}

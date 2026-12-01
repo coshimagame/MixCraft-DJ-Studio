@@ -564,6 +564,13 @@ def inject_perf(root, plan) -> dict:
         raise AlsError(
             f"AudioTrack が {len(tracks)} 本しかありません (Deck A / B の 2 本が必要)")
     deck_tracks = {"A": tracks[0], "B": tracks[1]}
+    # A template saved far beyond this performance opens on silence. This
+    # is a new performance, so do not inherit its cursor or loop/punch state.
+    transport = root.find("LiveSet/Transport")
+    if transport is not None:
+        _set_value(transport, "CurrentTime", 0)
+        for name in ("LoopOn", "PunchIn", "PunchOut"):
+            _set_value(transport, name, False)
     report = {"clips_written": 0, "decks": {"A": 0, "B": 0},
               "session_clips": {"A": 0, "B": 0},
               "slots_extended": {}, "scenes_extended": 0,
