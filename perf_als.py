@@ -16,8 +16,8 @@
     した (ユーザーの実ファイルでは本物の Sample /
     ArrangerAutomation が空のまま残り、書き出し分だけが
     ClipTimeable に入っていた)。
-  - オートメーションは ArrangerAutomation / Envelopes に
-    Envelope (EnvelopeTarget / PointeeId → パラメータの
+  - オートメーションはトラック直下の AutomationEnvelopes / Envelopes に
+    AutomationEnvelope (EnvelopeTarget / PointeeId → パラメータの
     AutomationTarget Id) として書く。対象パラメータがテン
     プレート内に見つからないエンベロープは書かず、警告する
     (存在しないパラメータを発明しない)。
@@ -247,11 +247,11 @@ def _timeable_sample(track):
 
 
 def _arranger(track):
-    """(Events, Envelopes) を返す。本物の <Sample> の中の
-    ArrangerAutomation を使い、Events / Envelopes だけが無け
-    れば作る (本物の空の ArrangerAutomation は Events と
-    AutomationTransformViewState を持ち、Envelopes はオート
-    メーションがある時に Live 自身が足す形)。"""
+    """Return clip events and the separate track automation container.
+
+    Live 10.1.43 saves parameter automation at the track root, not
+    inside MainSequencer/Sample/ArrangerAutomation (which holds clips).
+    """
     sample = _timeable_sample(track)
     if sample is None:
         raise AlsError(
@@ -262,10 +262,17 @@ def _arranger(track):
     events = arranger.find("Events")
     if events is None:
         events = ET.SubElement(arranger, "Events")
-    envelopes = arranger.find("Envelopes")
+    return events, _automation_envelopes(track)
+
+
+def _automation_envelopes(track):
+    container = track.find("AutomationEnvelopes")
+    if container is None:
+        container = ET.SubElement(track, "AutomationEnvelopes")
+    envelopes = container.find("Envelopes")
     if envelopes is None:
-        envelopes = ET.SubElement(arranger, "Envelopes")
-    return events, envelopes
+        envelopes = ET.SubElement(container, "Envelopes")
+    return envelopes
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +406,31 @@ def _prepare_perf_clip(template, entry, allocator, report):
     duration = _apply_sample_ref(clip, entry, report)
     _set_clip_region(clip, entry["offset_beats"], entry["end_beats"],
                      duration, entry.get("bpm"), report, entry)
+    # Live 10's Arrangement CurrentStart/End are ABSOLUTE timeline
+    # bounds, unlike the source-relative Loop region (confirmed by a
+    # Live-authored save). Using source end here truncated late clips.
+    start = entry["time_beats"]
+    length = entry.get("length_beats", entry["end_beats"] - entry["offset_beats"])
+    _set_value(clip, "CurrentStart", start)
+    _set_value(clip, "CurrentEnd", start + length)
+    warp = entry.get("warp_points") or []
+    if len(warp) >= 2 and all(s1 > s0 and b1 > b0
+            for (s0, b0), (s1, b1) in zip(warp, warp[1:])):
+        # Keep tempo changes within a coalesced song editable without
+        # changing its performed duration. Session keeps its original grid.
+        markers = clip.find("WarpMarkers")
+        if markers is None:
+            markers = ET.SubElement(clip, "WarpMarkers")
+        markers.clear()
+        for sec, beat in warp:
+            ET.SubElement(markers, "WarpMarker", Id="0",
+                          SecTime=_fmt(sec), BeatTime=_fmt(beat))
+        for key in ("LoopEnd", "OutMarker", "HiddenLoopEnd"):
+            _set_value(clip.find("Loop"), key, warp[-1][1])
+    elif warp:
+        report["warnings"].append(
+            f"{entry.get('name')}: 逆方向のジョグは Warp で再現できないため、"
+            "元の拍グリッドを使用しました")
     _realloc_ids(clip, allocator)
     return clip
 
@@ -446,19 +478,38 @@ def _prepare_session_clip(template, entry, allocator, report):
     return clip
 
 
-def _make_envelope(pointee_id, points, allocator):
-    envelope = ET.Element("Envelope")
+def _make_envelope(pointee_id, points, allocator, discrete=False):
+    envelope = ET.Element("AutomationEnvelope", Id=str(allocator.alloc()))
     target = ET.SubElement(envelope, "EnvelopeTarget")
     pointee = ET.SubElement(target, "PointeeId")
     pointee.set("Value", str(pointee_id))
     automation = ET.SubElement(envelope, "Automation")
     events = ET.SubElement(automation, "Events")
-    for beats, value in points:
-        event = ET.SubElement(events, "FloatEvent")
+    # Many MIDI messages can be drained in one audio callback. Only the
+    # final value at that audio-frame timestamp is audible. Keeping dozens
+    # of coincident breakpoints also makes Live 10's envelope editor unsafe.
+    ordered = sorted(dict(points).items())
+    if ordered and ordered[0][0] > -63072000:
+        ordered.insert(0, (-63072000, ordered[0][1]))
+    for beats, value in ordered:
+        event = ET.SubElement(events, "EnumEvent" if discrete else "FloatEvent")
         event.set("Id", str(allocator.alloc()))
         event.set("Time", _fmt(beats))
-        event.set("Value", _fmt(value))
+        event.set("Value", _fmt(int(value) if discrete else value))
+    view = ET.SubElement(automation, "AutomationTransformViewState")
+    _set_value(view, "IsTransformPending", False)
+    ET.SubElement(view, "TimeAndValueTransforms")
     return envelope
+
+
+def _write_envelope(track, pointee_id, points, allocator, discrete=False):
+    """Replace this parameter only; preserve unrelated template automation."""
+    envelopes = _automation_envelopes(track)
+    for existing in list(envelopes):
+        target = existing.find("EnvelopeTarget/PointeeId")
+        if target is not None and target.get("Value") == str(pointee_id):
+            envelopes.remove(existing)
+    envelopes.append(_make_envelope(pointee_id, points, allocator, discrete))
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +593,11 @@ def inject_perf(root, plan) -> dict:
     cleared = 0
     for track in deck_tracks.values():
         cleared += _clear_arrangement(track)
+        # A saved Session launch overrides Arrangement automation, even
+        # when transport is stopped. Start the exported performance in
+        # Arrangement; its Session clips remain available to launch later.
+        _set_value(track, "SavedPlayingSlot", -1)
+        _set_value(track, "SavedPlayingOffset", 0)
     cleared += _clear_arrangement(_master_track(root))
     report["arrangement_cleared"] = cleared
     if cleared:
@@ -550,6 +606,20 @@ def inject_perf(root, plan) -> dict:
             "取り除いてから書き出しました")
 
     allocator = als_writer._IdAllocator(root)
+    # Channel-volume automation already includes the performed crossfade.
+    # A template's A/B assignment would apply Live's crossfader AGAIN.
+    # Live 10 CrossFadeState: 0=A, 1=unassigned, 2=B (template return tracks
+    # and master use 1). Leave the master fader itself untouched.
+    for letter, track in deck_tracks.items():
+        assignment = _param(track, ("mixer", "CrossFadeState"))
+        if assignment is not None:
+            _set_value(assignment, "Manual", 1)
+            target = _target_id(assignment)
+            if target is not None:
+                _write_envelope(track, target, [(0, 1)], allocator, discrete=True)
+            report["warnings"].append(
+                f"Deck {letter}: クロスフェードは音量カーブへ反映済みのため、"
+                "Live の A/B 割当を解除しました。Session で再演する時は再割当してください")
     arrangers = {}
     for deck in ("A", "B"):
         entries = (plan.get("clips") or {}).get(deck) or []
@@ -620,28 +690,24 @@ def inject_perf(root, plan) -> dict:
     for key, points in (plan.get("envelopes") or {}).items():
         if not points:
             continue
-        if key == "tempo":
-            param = _tempo_param(root)
+        if key in ("tempo", "master"):
             master = _master_track(root)
+            param = (_tempo_param(root) if key == "tempo" else
+                     _param(master, ("mixer", "Volume"))
+                     if master is not None else None)
             if param is None or master is None:
                 report["warnings"].append(
-                    "テンポの書き込み先 (MasterTrack の Tempo) が無く、"
-                    "テンポエンベロープは書けませんでした")
+                    f"MasterTrack の {key} が無く、エンベロープは書けませんでした")
                 continue
             pointee = _target_id(param)
             if pointee is None:
                 report["warnings"].append(
-                    "Tempo に AutomationTarget が無く、テンポ"
+                    f"MasterTrack の {key} に AutomationTarget が無く、"
                     "エンベロープは書けませんでした")
                 continue
-            try:
-                _, envelopes_el = _arranger(master)
-            except AlsError:
-                report["warnings"].append(
-                    "MasterTrack に Arrangement の入れ物が無く、テンポ"
-                    "エンベロープは書けませんでした")
-                continue
-            envelopes_el.append(_make_envelope(pointee, points, allocator))
+            _write_envelope(master, pointee, points, allocator)
+            if key == "master":
+                _set_value(param, "Manual", points[0][1])
             report["envelopes_written"][key] = len(points)
             continue
         name, _, letter = key.rpartition("_")
@@ -656,8 +722,8 @@ def inject_perf(root, plan) -> dict:
                 f"Deck {letter} の {name} の書き込み先がテンプレートに"
                 "無いため、そのエンベロープは書けませんでした")
             continue
-        _, envelopes_el = _arranger(track)
-        envelopes_el.append(_make_envelope(pointee, points, allocator))
+        _write_envelope(track, pointee, points, allocator,
+                        discrete=name == "filter_type")
         report["envelopes_written"][key] = len(points)
 
     # Pass 28: a single-sided filter performance needs the

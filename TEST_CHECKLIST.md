@@ -1,5 +1,19 @@
 # Test checklist
 
+## 2026-12-01 — 音声 / Live修復
+- [x] 全体523 passed / 1 skipped（67.42秒、Qt非推奨警告3件）
+- [x] 最後のクロスフェード二重適用修正後、関連56件成功
+- [x] Live 10.1.43自身のEQオートメーション保存形式と比較
+- [x] 実曲2曲 / イベント1623件からArrangement・Sessionを復旧
+- [x] LiveでEQ点の表示・ドラッグ・Undo・別名保存・再読込・メーター追従
+- [x] DDJ-RB ASIO 44.1kHz / 4ch / 275 callbacks / status警告0
+- [x] 220HzをMaster 1/2、440HzをCue 3/4へ。Master=0でもCue信号保持
+- [x] API報告遅延5.805ms（物理遅延の測定ではない）
+- [ ] ヘッドホン実聴、物理ループバック、長時間演奏、他PCのドライバー
+- [ ] Liveとの音声一致比較、全デバイス編集、Live 11/12
+
+検証の制限と追試手順は MUSE_HANDOVER_2026-12-01.md を参照。
+
 ## Windows引き継ぎ — 2026-11-25
 - [x] 受領ZIPそのままの30件がWindowsでも成功
 - [x] 回帰テスト12件を追加し42件成功（Loop無音、rate連続性、EQ平滑化、HP追従等）

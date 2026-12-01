@@ -1,15 +1,11 @@
 """Pass 28 (user verdict 2026-11-28: 「オートメーションは反映
 されてない」): the automation audit.
 
-Stage isolation, from the user's REAL pass-27 export
-(mixcraft-performance-75ef3791.als): the file DOES contain the
-performance's envelopes — <Envelope> elements under
-Sample/ArrangerAutomation/Envelopes, PointeeIds resolving to
-the template's real AutomationTarget ids, with his EQ sweeps,
-filter sweep, crossfader and tempo moves all present. The
-journal -> replay -> write pipeline carried every knob event.
-What Live could not use was the VALUES: they were written in
-the wrong domains.
+The November 30 audit corrected an additional structural defect: Live 10
+reads track-root AutomationEnvelopes/Envelopes/AutomationEnvelope.
+The previous ArrangerAutomation/Envelopes location was ignored even when
+all values and target IDs were correct. These tests now inspect the
+Live-written container as well as the following value-domain rules.
 
   * Utility Gain / EQ Three bands store AMPLITUDE (linear),
     but the writer converted through a dB helper: neutral 1.0
@@ -176,7 +172,7 @@ def _envelopes_by_id(track):
     arr = track.find('./DeviceChain/MainSequencer/Sample/'
                      'ArrangerAutomation')
     out = {}
-    for env in arr.find('Envelopes'):
+    for env in track.findall('AutomationEnvelopes/Envelopes/AutomationEnvelope'):
         pid = int(env.find('./EnvelopeTarget/PointeeId')
                   .get('Value'))
         out[pid] = [(float(e.get('Time')), float(e.get('Value')))
@@ -220,7 +216,7 @@ def test_every_envelope_target_resolves_against_the_real_shape(
     master = ls.find('MasterTrack')
     arr = master.find('./DeviceChain/MainSequencer/'
                       'AudioSequencer/Sample/ArrangerAutomation')
-    for env in arr.find('Envelopes'):
+    for env in master.findall('AutomationEnvelopes/Envelopes/AutomationEnvelope'):
         pid = int(env.find('./EnvelopeTarget/PointeeId')
                   .get('Value'))
         assert pid in ids
@@ -306,19 +302,19 @@ def test_same_start_reprise_keeps_both_plays(tmp_path):
     first, second = clips
     # Both plays start from the same in-song cue point…
     for clip in (first, second):
-        start = float(clip.find('CurrentStart').get('Value'))
+        start = float(clip.find('Loop/LoopStart').get('Value'))
         assert abs(start - 1.302) < 0.01
     # …at their performed timeline positions: played at 14 s
-    # and 20.1 s, so 6.1 s apart = 12.2 beats on the 120 BPM
-    # grid (the absolute origin moves with the pass-28 bar
+    # and 20.1 s, so 6.1 s apart = 12.81 beats at the recorded 126 BPM
+    # (the absolute origin moves with the pass-28 bar
     # shift, the spacing must not).
     gap = float(second.get('Time')) - float(first.get('Time'))
-    assert abs(gap - 12.2) < 0.1
+    assert abs(gap - 12.81) < 0.01
     # …the false start short, the real take long.
     end_first = float(first.find('CurrentEnd').get('Value'))
     end_second = float(second.find('CurrentEnd').get('Value'))
-    assert end_first - 1.302 < 2.0     # 0.6 s of the song
-    assert end_second > 40.0           # the ~19.9 s take
+    assert end_first - float(first.get('Time')) < 2.0
+    assert end_second - float(second.get('Time')) > 40.0
 
 
 def test_export_saves_a_journal_copy_beside_the_als(tmp_path):

@@ -112,7 +112,7 @@ def _base_xml(eq_b=True):
         + _track(11, 'Deck B', 200, eq=eq_b)
         + '</Tracks>'
         '<MasterTrack><DeviceChain><Mixer>'
-        + _param('Tempo', '100', 301) +
+        + _param('Tempo', '100', 301) + _param('Volume', '1', 302) +
         '</Mixer><FreezeSequencer><AudioSequencer><Sample>'
         '<ArrangerAutomation><Events/><Envelopes/></ArrangerAutomation>'
         '</Sample></AudioSequencer></FreezeSequencer>'
@@ -220,7 +220,8 @@ def test_jog_seek_still_cuts(tmp_path):
     clips = _clips(tracks[0])
     assert len(clips) == 2
     assert float(als_writer._get_value(
-        clips[1], 'CurrentStart')) == pytest.approx(14.0)
+        clips[1].find('Loop'), 'LoopStart')) == pytest.approx(14.0)
+    assert float(als_writer._get_value(clips[1], 'CurrentStart')) == pytest.approx(4.0)
 
 
 # --- degenerate journals refuse --------------------------------------
@@ -424,7 +425,7 @@ def test_clips_land_in_the_sample_container_not_cliptimeable(tmp_path):
     # container (the old code raised on the master, which has
     # no MainSequencer, and silently dropped it).
     master = root.find('./LiveSet/MasterTrack')
-    menv = _arrangement(master).find('Envelopes')
+    menv = master.find('AutomationEnvelopes/Envelopes')
     pointees = [e.find('./EnvelopeTarget/PointeeId').get('Value')
                 for e in menv]
     assert '301' in pointees
