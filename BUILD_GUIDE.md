@@ -1,6 +1,6 @@
 # Build guide
 
-Windows x64 / Python 3.14。PowerShell:
+Windows x64 / **Python 3.12**。PowerShell:
 
 ```powershell
 python -m venv .venv
@@ -9,16 +9,22 @@ python -m venv .venv
 .venv\Scripts\python make_demo.py demo
 .venv\Scripts\python app.py
 .venv\Scripts\python build.py
-.venv\Scripts\python collect_licenses.py dist/MixCraftDJStudio/third-party-licenses
-Copy-Item demo,README.md,LICENSES.md,BUILD_GUIDE.md,ABLETON_COMPATIBILITY.md -Destination dist/MixCraftDJStudio -Recurse
+.venv\Scripts\python collect_licenses.py dist/MixAble/third-party-licenses
+Copy-Item demo,README.md,LICENSES.md,BUILD_GUIDE.md,ABLETON_COMPATIBILITY.md,assets -Destination dist/MixAble -Recurse
 ```
 
-dist/MixCraftDJStudioフォルダー全体を配布する。exe単体では動かない。
+dist/MixAbleフォルダー全体を配布する。exe単体では動かない。
 build.pyはPATHをPythonとWindows標準ディレクトリに限定し、別アプリの同名DLL混入を防ぐ。
-`MixCraftDJStudio.exe --smoke-test smoke` でデバイス不要の起動・ミックス検証。
-`MixCraftDJStudio.exe --audio-smoke-test smoke-audio` で実出力を約4秒検証する。
+ビルド前にmido/RtMidiを実際にimportし、欠けていれば失敗させる。
+PyInstaller単体ではhidden importが無くても成功扱いになることがあるため、
+`build.py`経由で作成する。スモーク結果の`midi_available`も確認する。
+`MixAble.exe --smoke-test smoke` でデバイス不要の起動・ミックス検証。
+`MixAble.exe --audio-smoke-test smoke-audio` で実出力を約4秒検証する。
 後者は合成音が鳴る。結果JSON・画面PNG・イベントJSONを指定フォルダーに保存する。
 署名・インストーラーは未実装。CIはPRとmain pushでテスト後にビルドしArtifactを保存。
 Windows 10/Ubuntuの実機検証は未実施。Ubuntuでのビルドは別パッケージが必要。
 CIで依存バージョンが取得できない場合は自動で最新版へ変更せず、互換性を再検証すること。
+python-rtmidi 1.5.8のWindows wheelはPython 3.12まで。
+3.14ではC++ビルドが必要になるため、配布・CIは3.12へ統一した。
+依存バージョンは変更していない。根拠: https://pypi.org/project/python-rtmidi/1.5.8/#files
 PyInstallerの動的DLL依存・ライセンス収集結果を配布前に確認すること。
