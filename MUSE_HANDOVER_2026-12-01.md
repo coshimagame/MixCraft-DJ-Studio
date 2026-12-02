@@ -1,0 +1,96 @@
+# MUSE引き継ぎ — MixAble 音声 / Live修復
+
+最終更新: 2026-12-02。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
+
+ユーザーの願いは「MixAbleで本番のDJプレイを行い、フェーダーや5つのノブの
+動きごと保存して、Liveで失敗した場所を後から直す」こと。見た目の刷新より
+無音・ヘッドホン・操作データの欠落を優先した。USER_INTENT.mdの製品名、
+DDJ-RB中心の操作、液晶色、ノブ構成は維持している。
+
+## 引き継ぐブランチ
+
+- `codex/audio-live-repair-20261130`
+- 土台: `muse/rekordbox-style-2` の `4782b6d`
+- mainへは未マージ。差分をレビューしてから統合する。
+- Nov26の別ブランチ `codex/live-validation-20261126` は古いRemote Scriptも含む。
+  現行MUSE v1.7へそのまま上書きしない。本修正はアプリ側。
+
+## 修正と根拠
+
+1. **ALSの操作が見えない**: FloatEventは書かれていたが入れ物が違った。
+   トラック直下のAutomationEnvelopesに変更。パラメータのAutomationTarget Idを
+   PointeeIdで参照。時間署名等の無関係なマスターエンベロープは保持。
+2. **EQの編集でLiveが落ちる**: 同じコールバック時刻の多数の点を最終値へ整理し、
+   Live形式の初期点を追加。実機で編集・保存が通った。2要因の単独切り分けは未実施。
+3. **曲が短く切れる**: CurrentEndに曲内終端を書いていた。配置先の絶対終端に修正。
+   ソース位置はLoop領域に保持する。
+4. **テンポ変更でずれる**: 一定BPM換算を廃止し、記録SET BPMを積分する。
+   まとめた速度変更の各境界をWarpマーカーに残す。set_bpm_anchorも読む。
+5. **触る前からノブが動く**: 疎な操作点を直線で結ぶと、長い無操作区間まで
+   フェードしてしまう。変更の1サンプル前まで旧値を保持する。
+6. **masterが抜ける**: ジャーナル再構成にはあったが出力プランに無かった。
+   MasterTrack/Mixer/Volumeへ独立して出力する。
+7. **二重クロスフェード**: チャンネル音量に合成した上で、テンプレートの
+   Liveクロスフェーダーが再度減衰させていた。A/B割当を解除し警告する。
+   SessionでLiveのクロスフェーダーを使う際は再割当が必要。
+8. **ヘッドホンが無音**: Cueがチャンネルフェーダー後だった。
+   EQ/FILTER/GAIN後、チャンネル音量・クロス・master前のPFLへ変更。
+   フェーダーを閉じた次曲をCueで確認できる。
+
+## ASIOの確認
+
+土台ブランチには既にDDJ-RBのネイティブ44.1kHz・4ch・チャンネル指定と
+48kHzエンジンからの変換がある。これを含むWindows版を再ビルドした。
+古いexeを起動し続けると修正は反映されない。
+
+配布検証でローカルvenvのmido/python-rtmidi欠落も発見した。PyInstallerは
+hidden importエラーを出しながら終了コード0にできてしまう。build.pyに
+MIDI依存のimport検査を追加し、requirements.txtの指定版を導入して再ビルドした。
+配布のsmoke.jsonでASIOとmidi_availableの両方を見る。MIDI依存のライセンスも同梱する。
+Python 3.12.16の分離環境を作成。CIも3.12へ統一し、ASIOとMIDIの組み込みを検査する。
+3.14でpython-rtmidi 1.5.8を使うとWindows wheelが無くC++コンパイラを要求されたため。
+
+実DDJ-RBで44.1kHz/4chを開き、アプリのcallback_cue4へ異なる低レベル信号を通した。
+Master 1/2は220Hz、Cue 3/4は440Hz。Bのチャンネルフェーダー0、クロスA端でも
+Cueを保持。Master=0で1/2がゼロ、3/4が非ゼロ。275 callbacks、status警告0。
+API報告遅延5.805ms。耳・物理端子・アンプまでの確認ではない。
+
+Sandbox内ではドライバーアクセスが拒否され、ASIO -1000 / hardware unavailable
+になった。同じコードを通常のWindows権限で実行すると成功した。機器故障と混同しない。
+Live等の別アプリがASIOを使用中なら閉じてから追試する。
+
+## テストと追試
+
+- 全体: Python 3.12.16で `python -m pytest -q`。最終件数はTEST_CHECKLIST.mdを参照。
+- skipは旧テストが要求する個人ファイルの別パスが存在しないため。実曲確認は以下で別途実施。
+- 本人のLive 10.1.43保存テンプレートに、本人の1623イベントを再注入。
+  Arrangement 2クリップ、Session A/B各1。実LiveでEQ曲線の表示・編集・Undo、
+  保存・再読込、再生パラメータと音声メーターを確認。
+- 12月2日、最終版を再読込して再生・メーター・EQ曲線を再確認。
+  テンプレートの古いTransport/CurrentTimeも発見し、出力時に0へ戻し、Loop/Punchを解除。
+- `tests/test_live10_repair.py`: テンポ120→60の秒数と拍数、遅い開始位置、
+  5ノブ・master・volume/cross、Warp、同時刻MIDI、PFLの回帰。
+- 実曲・実テンプレート・操作ログはリポジトリへ含めない。
+- ローカル成果物は作業フォルダーの `outputs/repair-2026-12-01/`。
+  `MixAble-recovered.als` と `-events.json` が復旧データ。
+  Liveで別名保存した確認用コピーも同じ出力フォルダー内にある。
+  `asio-routing-probe.json`、Live画面PNG、ビルド済みアプリも同じ場所に置く。
+
+## 必ず伝える制限
+
+- 今回の元ログにvolume/cross操作は無い。過去に記録されなかった動きは復元できない。
+  保存されていたEQ/Filter/tempo/masterは復旧した。新しいvolume/cross記録の変換はテスト済み。
+- EQ Three / Auto Filter / Warpはエンジンと別DSP。音声一致の保証はしていない。
+- 5ms平滑化の波形一致、スクラッチ・逆行ジョグ、長時間セットは未確認。
+- ALSを開けただけで「全Live互換」としない。11/12も未確認。
+- ヘッドホンの聴感チェック、物理レイテンシ、長時間負荷はユーザーの機器で残る。
+- REAは導入・doctor・rekordbox6の配布物インベントリまで。rekordboxを復号・
+  完全解析して連携したとは言わない。今回のLive修復は実ALSとソースの検証で行った。
+
+## 次の開発項目
+
+1. 実機でCue A/B切替、ヘッドホン音量、マスターを聞き比べる。
+   DDJ-RBの物理フェーダー/5ノブを動かして保存し、Liveの同時刻のカーブも照合する。
+2. 短い同一演奏をMixAble WAVとLiveレンダーで時間・音量・EQ比較する。
+3. Liveで編集した全パラメータをMixAbleへ戻す範囲を明確化し、往復テストを追加。
+4. Live10以外、テンプレート差、90分以上の回復・負荷試験。

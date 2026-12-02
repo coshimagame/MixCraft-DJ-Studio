@@ -3,7 +3,7 @@
 topologies between the 4-channel paths and the PC default —
 paired WASAPI endpoints and an RB master-only rung — and the
 engine grows a REAL headphone cue bus: monitored decks render
-post-EQ / post-gain, pre-crossfader, at deck volume into a cue
+post-EQ / post-gain, pre-channel-fader / crossfader / master into a cue
 buffer whenever the caller provides one.
 
 Proven here, without hardware:
@@ -14,7 +14,7 @@ Proven here, without hardware:
   status line is honest about the cue pair;
 - the engine's cue routing matrix: which output (master / cue)
   carries which deck under each monitor combination, at deck
-  volume, unaffected by the crossfader, following deck gain.
+  pre-fader level, unaffected by the crossfader, following deck gain.
 """
 import os
 
@@ -130,7 +130,7 @@ def _const_track(value, seconds=5):
 
 def _rig_engine():
     """Deck A constant 0.4 at volume 1.0; deck B constant 0.2
-    at volume 0.5 (cue contribution 0.1). Both playing."""
+    at volume 0.5 (pre-fader cue contribution 0.2). Both playing."""
     eng = Engine()
     eng.command('load', 0, _const_track(0.4))
     eng.command('load', 1, _const_track(0.2))
@@ -155,24 +155,27 @@ def test_cue_silent_when_nothing_monitored():
     assert np.max(np.abs(out)) > 0.3        # master still plays
 
 
-def test_cue_carries_monitored_deck_at_deck_volume():
+def test_cue_carries_monitored_deck_before_faders():
     eng = _rig_engine()
     eng.cue_decks = {0}
     _, cue = _render(eng)
-    # Deck A post volume*gain (1.0 * 1.0), PRE crossfader: the
+    # Deck A post gain (1.0), PRE channel/crossfader: the
     # crossfader sits at 0.5, so a post-crossfader cue would
     # read ~0.28, not 0.4.
     assert np.allclose(cue, 0.4, atol=0.02)
 
 
-def test_cue_follows_deck_volume_and_gain():
+def test_cue_ignores_channel_fader_but_follows_gain():
     eng = _rig_engine()
     eng.cue_decks = {1}
     _, cue = _render(eng)
-    assert np.allclose(cue, 0.1, atol=0.02)  # 0.2 * volume 0.5
+    assert np.allclose(cue, 0.2, atol=0.02)
+    eng.command('volume', 1, 0.0)
+    _, cue = _render(eng)
+    assert np.allclose(cue, 0.2, atol=0.02)
     eng.command('gain', 1, 0.5)
     _, cue = _render(eng)
-    assert np.allclose(cue, 0.05, atol=0.02)
+    assert np.allclose(cue, 0.1, atol=0.02)
 
 
 def test_cue_both_decks_sum_and_ignore_crossfader():
@@ -180,7 +183,7 @@ def test_cue_both_decks_sum_and_ignore_crossfader():
     eng.cue_decks = {0, 1}
     eng.command('cross', None, 0.0)          # master: deck A only
     out, cue = _render(eng)
-    assert np.allclose(cue, 0.5, atol=0.02)  # both decks, in full
+    assert np.allclose(cue, 0.6, atol=0.02)  # both decks, pre-fader
     # The master really did obey the crossfader (A only).
     assert np.allclose(out, 0.4, atol=0.03)
 

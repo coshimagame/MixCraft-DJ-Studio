@@ -15,7 +15,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          # python-rtmidi 1.5.8 publishes Windows wheels through CPython 3.12.
+          python-version: '3.12'
       - run: python -m pip install -r requirements.txt pytest==9.2.0 pyinstaller==6.22.3
       - name: Build ASIO-enabled PortAudio (vcpkg) into sounddevice's ASIO slot
         shell: pwsh
@@ -62,6 +63,7 @@ jobs:
           $hosts = $smoke.audio_inventory.hostapis
           Write-Host "Packaged PortAudio host APIs: $($hosts -join ', ')"
           if ($hosts -notcontains 'ASIO') { throw 'ASIO host missing from the packaged PortAudio' }
+          if (-not $smoke.midi_available) { throw 'MIDI backend missing from the packaged application' }
       - run: python collect_licenses.py dist/MixAble/third-party-licenses
       - run: Copy-Item demo,*.md -Destination dist/MixAble -Recurse
       - uses: actions/upload-artifact@v4

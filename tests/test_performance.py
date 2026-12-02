@@ -139,8 +139,9 @@ def test_build_perf_plan_converts_and_bakes_crossfader():
     # 1.0 (10 beats), held to the performance end (20 beats).
     volume_a = plan['envelopes']['volume_A']
     assert volume_a[0] == (0.0, pytest.approx(1.0 * 0.70710678))
-    assert volume_a[1] == (pytest.approx(10.0), pytest.approx(0.0, abs=1e-9))
-    assert volume_a[2] == (pytest.approx(20.0), pytest.approx(0.0, abs=1e-9))
+    assert volume_a[1][1] == volume_a[0][1]  # no premature fade
+    assert volume_a[2] == (pytest.approx(10.0), pytest.approx(0.0, abs=1e-9))
+    assert volume_a[3] == (pytest.approx(20.0), pytest.approx(0.0, abs=1e-9))
     # Neutral EQ / GAIN are UNITY amplitude lines (pass 28:
     # Live's plain domain is amplitude, 1.0 = 0 dB — the old
     # dB numbers made neutral read as 0.0 = silence); tempo is

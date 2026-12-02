@@ -105,6 +105,7 @@ pass 29 (ユーザーの実ジャーナルでの検証、2026-11-28):
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from pathlib import Path
 
 from engine import RATE
@@ -425,7 +426,7 @@ class _Reconstructor:
                         self.bpms.get(d["track"]) or self.set_bpm):
                     seg["anchor_frames"] = float(pos)
                     seg["anchor_frame"] = float(frame)
-        elif action == "set_bpm":
+        elif action in ("set_bpm", "set_bpm_anchor"):
             # Pass 26: a master tempo move. The deck rates arrive
             # as their own 'tempo' events right after this one,
             # so here only the series is extended.
@@ -580,16 +581,43 @@ def _step_value(series, frame):
     return value
 
 
-def _to_beats(series, set_bpm, end_frame):
+class _BeatClock:
+    """Integrate the recorded, piecewise-constant master tempo."""
+
+    def __init__(self, series, base_bpm):
+        values = {0.0: float(base_bpm)}
+        values.update((float(f), float(v)) for f, v in series if v > 0)
+        self.frames = sorted(values)
+        self.bpms = [values[f] for f in self.frames]
+        self.beats = [0.0]
+        for i in range(1, len(self.frames)):
+            self.beats.append(self.beats[-1] +
+                (self.frames[i] - self.frames[i - 1]) / RATE *
+                self.bpms[i - 1] / 60.0)
+
+    def __call__(self, frame):
+        i = max(0, bisect_right(self.frames, frame) - 1)
+        return self.beats[i] + (frame - self.frames[i]) / RATE * self.bpms[i] / 60.0
+
+
+def _to_beats(series, set_bpm, end_frame, beat_at=None):
     """(frame, value) 系列 → (beats, value) 点列。末尾は演奏の
     終わりまで最後の値を持続させる点を足す。"""
+    beat_at = beat_at or _BeatClock([], set_bpm)
     points = []
-    for frame, value in series:
-        beats = frame / RATE * set_bpm / 60.0
+    # Last command in an audio block wins. Hold the preceding value up
+    # to one sample before the change: connecting sparse knob messages
+    # directly would start a sweep seconds BEFORE the user touched it.
+    for frame, value in sorted(dict(series).items()):
+        beats = beat_at(frame)
         if points and points[-1][1] == value:
             continue
+        if points:
+            before = beat_at(max(0, frame - 1))
+            if before > points[-1][0]:
+                points.append((before, points[-1][1]))
         points.append((beats, value))
-    total = end_frame / RATE * set_bpm / 60.0
+    total = beat_at(end_frame)
     if points and points[-1][0] < total:
         points.append((total, points[-1][1]))
     return points
@@ -605,6 +633,10 @@ def _coalesce_segments(segments, bpms, set_bpm):
     結合しないのでクリップ境界のまま残る。"""
     merged = []
     for seg in segments:
+        source_end = seg.get("end_offset_frames", seg["offset_frames"] +
+                             (seg["end_frame"] - seg["start_frame"]) * seg["rate"])
+        warp = [(seg["start_frame"], seg["offset_frames"]),
+                (seg["end_frame"], source_end)]
         if merged:
             prev = merged[-1]
             bpm = bpms.get(seg["track"]) or set_bpm
@@ -618,12 +650,13 @@ def _coalesce_segments(segments, bpms, set_bpm):
                     and abs(seg["offset_frames"] - prev_end_pos) \
                     <= _absorb_frames(bpm):
                 prev["end_frame"] = seg["end_frame"]
+                prev["warp_frames"].extend(warp[1:])
                 if seg.get("end_offset_frames") is not None:
                     prev["end_offset_frames"] = seg["end_offset_frames"]
                 else:
                     prev.pop("end_offset_frames", None)
                 continue
-        merged.append(dict(seg))
+        merged.append(dict(seg, warp_frames=warp))
     return merged
 
 
@@ -658,10 +691,9 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
         (テンプレの状態を保存する)。
       - テンポは SET BPM が基準。演奏中にマスター SET BPM を
         動かした場合は、その移動が階段状にエンベロープへ入る
-        (拍位置は基準 SET BPM のグリッドで換算する)。
-      - クリップは演奏した時刻 (SET BPM 換算の拍) に置く。
-        デッキの rate × 曲 BPM が SET BPM と違う区間は、Live
-        上のクリップ長が演奏時間とずれる (警告を出す)。
+        (拍位置は記録されたテンポを時間積分して換算する)。
+      - クリップは演奏した時刻に置き、絶対終端も演奏時間から求める。
+        連続する速度変更は曲内の Warp マーカーに反映する。
       - 小節合わせ (pass 28): 最初のクリップの曲のダウン
         ビートが Live の小節線に乗るよう、クリップと全エン
         ベロープを一律に Δ 拍ずらす (相対配置は不変、ドリ
@@ -672,10 +704,14 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
     warnings = list(recon["warnings"])
     end_frame = recon["end_frame"]
     auto = recon["automation"]
+    beat_at = _BeatClock(recon.get("set_bpm_series") or [], set_bpm)
+
+    def points(series):
+        return _to_beats(series, set_bpm, end_frame, beat_at)
 
     # クロスフェーダーを焼き込んだチャンネル音量系列
     cross = auto["cross"]
-    envelopes = {}
+    envelopes = {"master": points(auto["master"])}
     filter_sides = {}
     for i in range(2):
         volume = auto[i]["volume"]
@@ -688,7 +724,7 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
                 else math.sin(x * math.pi / 2)
             baked.append((frame, gain * fade))
         letter = "AB"[i]
-        envelopes[f"volume_{letter}"] = _to_beats(baked, set_bpm, end_frame)
+        envelopes[f"volume_{letter}"] = points(baked)
         # Pass 28: Live's plain domain for Utility Gain and the
         # EQ Three bands is AMPLITUDE (see the module docstring's
         # evidence), and the engine's own values already ARE
@@ -696,12 +732,10 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
         # value for a band (the engine multiplies the band by
         # exactly that). Write them unchanged; the old dB numbers
         # read as silence / invalid values in Live.
-        envelopes[f"gain_{letter}"] = _to_beats(
-            auto[i]["gain"], set_bpm, end_frame)
+        envelopes[f"gain_{letter}"] = points(auto[i]["gain"])
         for band in ("eq_low", "eq_mid", "eq_high"):
-            envelopes[f"{band}_{letter}"] = _to_beats(
-                [(f, 2.0 * v) for f, v in auto[i][band]],
-                set_bpm, end_frame)
+            envelopes[f"{band}_{letter}"] = points(
+                [(f, 2.0 * v) for f, v in auto[i][band]])
         # Pass 28: FILTER — Hz for Cutoff, a FilterType step
         # envelope only when the performance ENGAGES both sides,
         # and nothing at all when the knob was never touched.
@@ -719,17 +753,16 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
             filter_sides[letter] = "none"
         elif engaged == {"lp"}:
             filter_sides[letter] = "lp"
-            envelopes[f"filter_{letter}"] = _to_beats(
-                [(f, _filter_hz(v)) for f, v in raw_filter],
-                set_bpm, end_frame)
+            envelopes[f"filter_{letter}"] = points(
+                [(f, _filter_hz(v)) for f, v in raw_filter])
         elif engaged == {"hp"}:
             filter_sides[letter] = "hp"
             # Neutral points take the HP side's open value
             # (20 Hz) — the LP formula would give 20 kHz, which
             # as a high-pass cutoff is nearly silence.
-            envelopes[f"filter_{letter}"] = _to_beats(
+            envelopes[f"filter_{letter}"] = points(
                 [(f, 20.0 if v == 0.5 else _filter_hz(v))
-                 for f, v in raw_filter], set_bpm, end_frame)
+                 for f, v in raw_filter])
         else:
             filter_sides[letter] = "both"
             # The type at a neutral point carries the side in
@@ -751,19 +784,17 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
                     hz_points.append(
                         (f, 20000.0 if current == 0.0 else 20.0))
                 type_points.append((f, current))
-            envelopes[f"filter_{letter}"] = _to_beats(
-                hz_points, set_bpm, end_frame)
-            envelopes[f"filter_type_{letter}"] = _to_beats(
-                type_points, set_bpm, end_frame)
-    total_beats = end_frame / RATE * set_bpm / 60.0
+            envelopes[f"filter_{letter}"] = points(hz_points)
+            envelopes[f"filter_type_{letter}"] = points(type_points)
+    total_beats = beat_at(end_frame)
     # Pass 26: the Master Tempo envelope follows the recorded
     # SET BPM series — the base tempo, stepped at each master
-    # move the performance made (frames convert to beats on the
-    # base grid, like every other envelope here). No recorded
+    # move the performance made (frames convert through the integrated
+    # tempo map, like every other envelope here). No recorded
     # series (older logs / unknown base) keeps the constant line.
     series = recon.get("set_bpm_series") or []
     if series:
-        envelopes["tempo"] = _to_beats(series, set_bpm, end_frame)
+        envelopes["tempo"] = points(series)
     else:
         envelopes["tempo"] = [(0.0, float(set_bpm)),
                               (total_beats, float(set_bpm))] \
@@ -807,17 +838,21 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
             clips["AB"[i]].append({
                 "file": seg["track"],
                 "name": meta.get("name") or Path(seg["track"]).stem,
-                "time_beats": start_s * set_bpm / 60.0,
+                "time_beats": beat_at(seg["start_frame"]),
+                "length_beats": beat_at(seg["end_frame"]) - beat_at(seg["start_frame"]),
                 "offset_beats": offset_s * bpm / 60.0,
                 "end_beats": end_s * bpm / 60.0,
                 "duration_seconds": meta.get("duration_seconds"),
                 "bpm": bpm,
                 "rate": seg["rate"],
+                "warp_points": [(source / RATE,
+                    offset_s * bpm / 60.0 + beat_at(frame) - beat_at(seg["start_frame"]))
+                    for frame, source in seg["warp_frames"]],
             })
             if abs(seg["rate"] * bpm - set_bpm) > 0.5:
                 warnings.append(
-                    f"{seg['track']}: デッキ rate × 曲 BPM が SET BPM と"
-                    "違うため、Live 上のクリップ長が演奏時間とずれます")
+                    f"{seg['track']}: デッキ rate × 曲 BPM が基準 SET BPM と"
+                    "異なるため、演奏時刻に合わせた Warp マーカーを使用します")
     # Pass 28: bar alignment — shift the whole timeline so the
     # first clip's track downbeat lands on a Live bar line.
     shift = _bar_shift(clips, track_meta, set_bpm)

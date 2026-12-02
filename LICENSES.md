@@ -13,6 +13,7 @@
 |soundfile / libsndfile|decode|BSD-3-Clause / LGPL: https://python-soundfile.readthedocs.io/ and https://libsndfile.github.io/libsndfile/|
 |CFFI / pycparser|native bindings|MIT/BSD, see bundled metadata|
 |PyInstaller|packager|GPL with bootloader exception: https://pyinstaller.org/en/stable/license.html|
+|mido 1.3.3 / python-rtmidi 1.5.8|MIDI入出力|MIT、インストール済みdistributionのLICENSEを同梱（2026-12-02確認）|
 
 動的ライブラリを分離するonedir形式。LGPLライブラリの差し替え・ライセンス通知・
 対応するソース入手方法などの義務を配布段階で満たす必要がある。

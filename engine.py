@@ -1122,7 +1122,7 @@ class Engine:
         """Render one block of the master mix. Pass 37: when
         `cue` is a (frames, 2) buffer, it is filled with the
         headphone cue mix — every deck in self.cue_decks, post
-        EQ/filter and post volume*gain, PRE crossfader and pre
+        EQ/filter and channel GAIN, PRE channel fader, crossfader and
         master gain (what a DJ hears in the headphones while
         the room hears the master). The cue mix is soft-limited
         like the master; decks that are not playing contribute
@@ -1158,7 +1158,7 @@ class Engine:
                 level = (cur['volume_arr'][:n]*cur['gain_arr'][:n])[:,None]
                 deck_mix = block*level
                 if cue is not None and di in self.cue_decks:
-                    cue[:n] += deck_mix
+                    cue[:n] += block * cur['gain_arr'][:n, None]
                 out[:n] += deck_mix*gain[:n]
         if cue is not None:
             cue[:] = _soft_limit(cue.astype('float32'))

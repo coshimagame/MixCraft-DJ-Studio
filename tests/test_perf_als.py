@@ -93,7 +93,7 @@ def _base_xml(eq_b=True):
         + _track(11, 'Deck B', 200, eq=eq_b)
         + '</Tracks>'
         '<MasterTrack><DeviceChain><Mixer>'
-        + _param('Tempo', '100', 301) +
+        + _param('Tempo', '100', 301) + _param('Volume', '0.2', 302) +
         '</Mixer><FreezeSequencer><AudioSequencer><Sample>'
         '<ArrangerAutomation><Events/><Envelopes/></ArrangerAutomation>'
         '</Sample></AudioSequencer></FreezeSequencer>'
@@ -140,11 +140,12 @@ def _arrangement(track):
 
 def _envelope_for(track, pointee_id):
     arranger = _arrangement(track)
-    for envelope in arranger.find('Envelopes'):
+    for envelope in track.findall('AutomationEnvelopes/Envelopes/AutomationEnvelope'):
         pointee = envelope.find('./EnvelopeTarget/PointeeId')
         if pointee is not None and pointee.get('Value') == str(pointee_id):
             return [(float(e.get('Time')), float(e.get('Value')))
-                    for e in envelope.find('./Automation/Events')]
+                    for e in envelope.find('./Automation/Events')
+                    if float(e.get('Time')) >= 0]
     return None
 
 
@@ -170,7 +171,9 @@ def test_generate_places_clips_and_envelopes(tmp_path):
     assert float(als_writer._get_value(clips_a[0], 'CurrentStart')) == 0.0
     assert float(als_writer._get_value(clips_a[0], 'CurrentEnd')) == 4.0
     assert float(clips_b[0].get('Time')) == 2.0
-    assert float(als_writer._get_value(clips_b[0], 'CurrentEnd')) == 2.0
+    assert float(als_writer._get_value(clips_b[0], 'CurrentStart')) == 2.0
+    assert float(als_writer._get_value(clips_b[0], 'CurrentEnd')) == 4.0
+    assert float(als_writer._get_value(clips_b[0].find('Loop'), 'LoopStart')) == 0.0
     assert als_writer._get_value(clips_a[0], 'Name') == 'Alpha'
 
     # Volume A (PointeeId 100): the crossfader is baked in —
@@ -178,8 +181,9 @@ def test_generate_places_clips_and_envelopes(tmp_path):
     # at unity since pass 28), ~0 once cross hits 1.0.
     volume_a = _envelope_for(tracks[0], 100)
     assert volume_a[0] == (0.0, pytest.approx(1.0 * 0.70710678))
-    assert volume_a[1][0] == 2.0
-    assert volume_a[1][1] == pytest.approx(0.0, abs=1e-9)
+    assert volume_a[1][1] == volume_a[0][1]  # hold until the change
+    assert volume_a[2][0] == 2.0
+    assert volume_a[2][1] == pytest.approx(0.0, abs=1e-9)
     # Neutral EQ / GAIN are flat UNITY lines on their own
     # targets — pass 28: Live's plain domain for both is
     # amplitude (1.0 = 0 dB). The pre-pass-28 code wrote dB
