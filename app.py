@@ -8,6 +8,7 @@ import time
 from collections import deque
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 def _enable_bundled_asio(roots=None):
     """Pass 24, item 6 — the user's 「asioもrbの使って」 (use the
@@ -49,9 +50,9 @@ import sounddevice as sd
 import soundfile as sf
 from queue import SimpleQueue
 from PySide6.QtCore import (Qt, QTimer, Signal, QObject, QEvent,
-    QRectF, QPointF)
+    QRect, QRectF, QPointF)
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics,
-    QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient)
+    QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QSlider, QFileDialog, QComboBox, QMessageBox, QFrame, QProgressBar, QScrollArea,
     QSizePolicy)
@@ -67,6 +68,7 @@ from engine import (Engine, Journal, RATE, GRID_CONFIDENT,
 from audio_config import (diagnose_ladder, plan_auto, rb_name_match,
                           resolve_output)
 from midi_input import MidiController
+from audio_diagnostics import AudioTelemetry, DeviceCallback, StereoFIFO
 import als_import
 import i18n
 import perf_als
@@ -94,14 +96,21 @@ class _NativeRateCallback:
         self.step = source_rate // gcd
         self.den = device_rate // gcd
         self.phase = 0
-        self.taps = 64
+        self.taps = 96
+        self.delay_seconds = (self.taps-1) / (2*source_rate)
         self.history = np.zeros((self.taps - 1, channels), np.float32)
         offsets = np.arange(self.taps) - (self.taps - 1)
         frac = np.arange(self.den)[:, None] / self.den
         cutoff = 0.90 * device_rate / source_rate
-        kernel = (cutoff * np.sinc(cutoff * (
-            offsets[None, :] + (self.taps - 1) / 2 - frac))
-            * np.hamming(self.taps)[None, :])
+        distance = offsets[None, :] + (self.taps - 1) / 2 - frac
+        # The window must follow the fractional phase with the sinc.
+        # The previous fixed Hamming window created phase-periodic sidebands
+        # (~-73 dB on 440/1000 Hz). A shifted Kaiser window measured below
+        # -110 dB, with >100 dB attenuation of a 23 kHz input.
+        radius = self.taps / 2
+        window = np.i0(10 * np.sqrt(np.maximum(0, 1-(distance/radius)**2))) / np.i0(10)
+        window[np.abs(distance) > radius] = 0
+        kernel = cutoff * np.sinc(cutoff * distance) * window
         self.kernel = (kernel / kernel.sum(axis=1, keepdims=True)
                        ).astype(np.float32)
         self.offsets = np.arange(self.taps)
@@ -308,23 +317,24 @@ def _lcd_gradient(top, bottom):
     return glass
 
 
+@lru_cache(maxsize=128)
+def _lcd_dots(left, top, right, bottom):
+    # Geometry is static. Rebuilding thousands of Python/Qt point objects
+    # per repaint held the GIL long enough to starve a 256-frame ASIO block.
+    return QPolygonF([QPointF(x, y)
+                      for x in range(left + 3, right - 1, 6)
+                      for y in range(top + 3, bottom - 1, 6)])
+
+
 def _paint_lcd_overlay(p, rect):
     """The unlit dot-matrix ghost grid and the inset shading over an
     LCD glass surface: the grid is deliberately faint (alpha 13) —
     visible on a close look, never noisy behind text — and the dark
     top/left shading with the faint light bottom edge is what makes
     the surface read as a window SET INTO the chassis."""
-    points = []
-    x = rect.left() + 3
-    while x < rect.right() - 1:
-        y = rect.top() + 3
-        while y < rect.bottom() - 1:
-            points.append(QPointF(x, y))
-            y += 6
-        x += 6
     p.setPen(QPen(QColor(34, 43, 28, 13), 2, Qt.PenStyle.SolidLine,
                   Qt.PenCapStyle.RoundCap))
-    p.drawPoints(QPolygonF(points))
+    p.drawPoints(_lcd_dots(rect.left(), rect.top(), rect.right(), rect.bottom()))
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor(18, 24, 14, 70))
     p.drawRect(rect.left(), rect.top(), rect.width(), 2)
@@ -346,6 +356,16 @@ def paint_lcd_glass(p, rect, bezel=True):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(rect.adjusted(0, 0, -1, -1))
 
+
+@lru_cache(maxsize=16)
+def _wave_glass(width, height, pixel_ratio):
+    surface = QPixmap(round(width*pixel_ratio), round(height*pixel_ratio))
+    surface.setDevicePixelRatio(pixel_ratio)
+    p = QPainter(surface)
+    paint_lcd_glass(p, QRect(0, 0, width, height))
+    p.end()
+    return surface
+
 def _is_bar_tick(k, bar_offset, beats_per_bar):
     """Pass 28: grid beat k is a BAR (downbeat) tick when
     (k - bar_offset) is a whole number of bars. The analysis
@@ -362,6 +382,31 @@ class Result(QObject):
 # waveform (pass 7). Pass 9 slims both the widget and the strip a
 # little — part of the height the browser panel gains.
 WAVE_OVERVIEW_HEIGHT = 14
+
+
+def _wave_columns_image(cols, height, midpoint, scale, played, minimum=0):
+    """Rasterise the SAME one-pixel true-max columns in one native array pass.
+
+    No decimation, smoothing or change of peak resolution. Avoid thousands
+    of Python->Qt drawLine calls competing with the audio thread's GIL.
+    """
+    width = len(cols)
+    if width == 0 or height <= 0:
+        return QImage()
+    radii = np.maximum(minimum, (cols * scale).astype(np.int32))
+    ink = np.abs(np.arange(height)[:, None] - midpoint) <= radii[None, :]
+    rgba = np.empty((height, width, 4), np.uint8)
+    color = QColor(COLOR_LCD_INK)
+    rgba[:, :, :3] = (color.red(), color.green(), color.blue())
+    # Ahead-of-playhead ink uses the original ghost colour.
+    played = max(0, min(width, played))
+    rgba[:, played:, :3] = (34, 43, 28)
+    alpha = np.full(width, 100, np.uint8)
+    alpha[:played] = 255
+    rgba[:, :, 3] = ink * alpha
+    return QImage(rgba.data, width, height, width*4,
+                  QImage.Format.Format_RGBA8888).copy()
+
 
 class Waveform(QWidget):
     """Pass 7 (user direction, 2026-11-26: 「波形データが流れるのも
@@ -402,7 +447,7 @@ class Waveform(QWidget):
         # lighter ghost ink. (Pass 9's overview dimmed the played
         # part instead; the LCD density rule is the brief's, and it
         # applies to both areas alike.)
-        paint_lcd_glass(p, self.rect())
+        p.drawPixmap(0, 0, _wave_glass(self.width(), self.height(), self.devicePixelRatioF()))
         if self.playing:
             # Pass 15: the playing deck's waveform window wears the
             # same heavy ink frame as its info window.
@@ -475,14 +520,8 @@ class Waveform(QWidget):
         # side is one pass so the pen is set only twice.
         cols = window_columns(self.track.peaks, total, start, end, w)
         mid_i = int(mid)
-        p.setPen(QPen(QColor(COLOR_LCD_INK), 1))
-        for x in range(0, w//2 + 1):
-            y = int(cols[x]*(mid-6))
-            p.drawLine(x, mid_i-y, x, mid_i+y)
-        p.setPen(QPen(QColor(34, 43, 28, 100), 1))
-        for x in range(w//2 + 1, w):
-            y = int(cols[x]*(mid-6))
-            p.drawLine(x, mid_i-y, x, mid_i+y)
+        p.drawImage(0, 0, _wave_columns_image(cols, main_h, mid_i,
+                                             mid-6, w//2+1))
         # Playhead: fixed at the centre of the scrolling area — a
         # solid ink line on the glass.
         p.setPen(QPen(QColor(COLOR_LCD_INK), 2))
@@ -499,14 +538,8 @@ class Waveform(QWidget):
         pos_x = int(self.position/max(1, total)*w)
         ocols = window_columns(self.track.peaks, total, 0, total, w)
         omid_i = int(omid)
-        p.setPen(QPen(QColor(COLOR_LCD_INK), 1))
-        for x in range(0, min(pos_x, w)):
-            y = max(1, int(ocols[x]*(WAVE_OVERVIEW_HEIGHT/2-2)))
-            p.drawLine(x, omid_i-y, x, omid_i+y)
-        p.setPen(QPen(QColor(34, 43, 28, 100), 1))
-        for x in range(min(pos_x, w), w):
-            y = max(1, int(ocols[x]*(WAVE_OVERVIEW_HEIGHT/2-2)))
-            p.drawLine(x, omid_i-y, x, omid_i+y)
+        p.drawImage(0, oy, _wave_columns_image(ocols, WAVE_OVERVIEW_HEIGHT,
+            omid_i-oy, WAVE_OVERVIEW_HEIGHT/2-2, pos_x, minimum=1))
         if show_grid:
             # Overview: BAR ticks only — beat ticks would merge
             # into a solid band at whole-track scale. Pass 28:
@@ -1850,12 +1883,17 @@ class Window(QMainWindow):
         self.cue_stream = None
         self.audio_mode = None      # plan kind that opened
         self._cue_live = False
-        self._cue_blocks = deque(maxlen=8)
+        self._cue_fifo = StereoFIFO()
         self._cue_lock = threading.Lock()
         # Pass 39: the master WAV recorder (see WavRecorder).
         self._recorder = None
         self._recording = False
         self.audio_status_count = 0
+        self.audio_telemetry = AudioTelemetry()
+        self.audio_cue_telemetry = AudioTelemetry()
+        self.diagnostic_original = None
+        self._diagnostic_busy = False
+        self.audio_diagnostic_dialog = None
         self.callback_count = 0
         self.callback_seconds = 0.0
         self.callback_max_seconds = 0.0
@@ -1986,6 +2024,9 @@ class Window(QMainWindow):
         # (MW-FACTORY / OFFLINE / version) are gone — the brand title
         # and the language toggle are all the header carries now.
         header.addStretch()
+        self.audio_settings_button = QPushButton('')
+        self.audio_settings_button.clicked.connect(self.show_audio_diagnostics)
+        header.addWidget(self.audio_settings_button)
         # Language toggle (pass 10): a small segmented pair at the
         # header's right end — EN | 日本語, each labelled in its own
         # language (the standard convention). The checked button
@@ -2416,6 +2457,7 @@ class Window(QMainWindow):
         self._reg(self.live_button.setText, 'export_live')
         self._reg(self.apply_button.setText, 'apply')
         self._reg(self.diag_button.setText, 'diag_export')
+        self._reg(self.audio_settings_button.setText, 'audio_settings')
         self._reg(self._paint_rec_button, 'rec_button')
         self._reg(self.setlist_label.setText, 'setlist_caption')
         self._reg(self.mix_reset.setText, 'timer_reset')
@@ -2558,7 +2600,15 @@ class Window(QMainWindow):
         for options in variants:
             stream = None
             try:
+                if not hasattr(self, 'audio_telemetry'):
+                    self.audio_telemetry = AudioTelemetry()
+                options = dict(options)
+                cue_endpoint = getattr(cb, '__name__', '') == 'callback_cue_paired'
+                options['callback'] = DeviceCallback(options['callback'], self,
+                    options['samplerate'], cue_endpoint=cue_endpoint)
                 stream = sd.OutputStream(**options)
+                stream._mixable_src_delay_seconds = getattr(
+                    options['callback'].callback, 'delay_seconds', 0.0)
                 stream.start()
                 return stream
             except Exception as error:
@@ -2588,7 +2638,7 @@ class Window(QMainWindow):
                 setattr(self, attr, None)
         self._cue_live = False
         with self._cue_lock:
-            self._cue_blocks.clear()
+            self._cue_fifo.clear()
 
     def _audio_plans(self, selection):
         """Pass 37: the ordered output topologies start_audio
@@ -2671,6 +2721,9 @@ class Window(QMainWindow):
         self._audio_attempted = True
         self._audio_last_attempt = time.monotonic()
         self._close_streams()
+        self.audio_telemetry = AudioTelemetry()
+        self.audio_cue_telemetry = AudioTelemetry()
+        self.diagnostic_original = None
         selection = self.devices.currentData()
         # Pass 25: the ladder is diagnosable. The device landscape
         # is captured BEFORE opening; every open attempt below
@@ -2877,6 +2930,42 @@ class Window(QMainWindow):
                 self.devices.setItemData(
                     row, f"{d['name']}: {state_of(data)}",
                     Qt.ItemDataRole.ToolTipRole)
+    def show_audio_diagnostics(self):
+        from audio_diagnostic_ui import AudioDiagnosticDialog
+        self.audio_diagnostic_dialog = AudioDiagnosticDialog(self)
+        self.audio_diagnostic_dialog.show()
+
+    def audio_diagnostic_snapshot(self):
+        original = self.diagnostic_original
+        stream = self.stream
+        return dict(
+            device=self.audio_device_name, hostapi=self.hostapi_name,
+            mode='original' if original is not None else 'dj',
+            internal_rate=RATE,
+            output_rate=getattr(stream, 'samplerate', None),
+            output_channels=getattr(stream, 'channels', None),
+            configured_buffer_frames=getattr(stream, 'blocksize', None),
+            api_latency_seconds=getattr(stream, 'latency', None),
+            output_src_delay_seconds=(0.0 if original is not None else
+                                      getattr(stream, '_mixable_src_delay_seconds', 0.0)),
+            physical_latency_measured=False,
+            telemetry=self.audio_telemetry.snapshot(),
+            cue_telemetry=self.audio_cue_telemetry.snapshot(),
+            cue_fifo=dict(queued_frames=self._cue_fifo.size,
+                          dropped_frames=self._cue_fifo.dropped_frames,
+                          missing_frames=self._cue_fifo.missing_frames,
+                          overruns=self._cue_fifo.overruns, underruns=self._cue_fifo.underruns),
+            decks=[dict(source_rate=getattr(d['track'], 'source_rate', None),
+                        source_subtype=getattr(d['track'], 'source_subtype', None),
+                        invalid_decoded_samples=getattr(d['track'], 'invalid_samples', None),
+                        rate=d['rate'], key_lock=d['key_lock'],
+                        playing=d['playing']) for d in self.engine.decks],
+            original=(dict(source_rate=original.source_rate, output_rate=original.output_rate,
+                           subtype=original.subtype, invalid_samples=original.invalid_samples,
+                           source_peak=original.source_peak, manual_level=original.level,
+                           position=original.position, bypasses_internal_rate=True)
+                      if original is not None else None))
+
     def export_diagnostics(self):
         """Pass 36 (promised 2026-11-28 after the ASIO diagnosis
         stalled for hours on fetching a file out of AppData by
@@ -2988,6 +3077,8 @@ class Window(QMainWindow):
         minute while an RB is visible) or the moment the
         DDJ-RB's MIDI connects, since MIDI presence proves the
         hardware is attached and awake."""
+        if getattr(self, '_diagnostic_busy', False):
+            return
         midi_now = bool(getattr(self.midi, 'connected', False)) \
             if getattr(self, 'midi', None) is not None else False
         midi_just_connected = midi_now and not self._midi_was_connected
@@ -3039,7 +3130,7 @@ class Window(QMainWindow):
         self._tap_recorder(master)
         outdata[:] = master
         with self._cue_lock:
-            self._cue_blocks.append(cue)
+            self._cue_fifo.write(cue)
 
     def callback_cue_paired(self, outdata, frames, time_info,
                             status):
@@ -3047,17 +3138,8 @@ class Window(QMainWindow):
         blocks the master callback rendered; an empty queue is
         silence, not an error."""
         if status: self.audio_status_count += 1
-        block = None
         with self._cue_lock:
-            if self._cue_blocks:
-                block = self._cue_blocks.popleft()
-        if block is None:
-            outdata[:] = 0
-            return
-        n = min(frames, len(block))
-        outdata[:n] = block[:n]
-        if n < frames:
-            outdata[n:] = 0
+            self._cue_fifo.read_into(outdata)
 
     def callback(self,outdata,frames,time_info,status):
         started = time.perf_counter()
@@ -4356,6 +4438,8 @@ class Window(QMainWindow):
             self.move(x, y)
     def closeEvent(self,event):
         self.timer.stop()
+        if self.audio_diagnostic_dialog is not None:
+            self.audio_diagnostic_dialog.close()
         self.midi.close()
         self.pool.shutdown(wait=True)
         # Pass 39: a take still running ends with the window —

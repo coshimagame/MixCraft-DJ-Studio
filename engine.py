@@ -45,6 +45,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly, correlate, find_peaks, lfilter
 from analysis import BeatGrid, GRID_CONFIDENT, estimate_beat_grid, estimate_key
+from audio_resampling import convert_audio
 
 RATE = 48000
 SMOOTH_FRAMES = 240  # 5 ms at 48 kHz
@@ -83,6 +84,9 @@ class Track:
     # rekordbox anchor cue, whose beat is a downbeat by the
     # user's own marking). Declared last, like bar_offset.
     bar_offset_known: bool = False
+    source_rate: int = RATE
+    source_subtype: str = ''
+    invalid_samples: int = 0
     def grid(self):
         return BeatGrid(self.bpm, self.beat_offset) if self.bpm else None
 
@@ -116,10 +120,12 @@ def load_track(path, cache=None):
     if not len(audio):
         raise ValueError('Empty audio file')
     audio = np.repeat(audio, 2, axis=1) if audio.shape[1] == 1 else audio[:, :2]
+    invalid_samples = int(np.count_nonzero(~np.isfinite(audio)))
+    audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
     if rate != RATE:
-        gcd = math.gcd(rate, RATE)
-        audio = resample_poly(audio, RATE // gcd, rate // gcd).astype('float32')
-    audio = np.nan_to_num(audio)
+        audio = convert_audio(audio, rate, RATE)
+    audio = np.ascontiguousarray(np.nan_to_num(
+        audio, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32)
     peaks = compute_peaks(audio)
     if cached:
         beat_conf = cached.get('beat_confidence')
@@ -148,7 +154,9 @@ def load_track(path, cache=None):
         return Track(str(Path(path).resolve()), audio, peaks, bpm, cached['confidence'],
                      offset, beat_conf or 0.0, cached['key'], cached['camelot'],
                      cached['key_confidence'] or 0.0,
-                     bar_offset=bar_offset, bar_offset_known=bar_known)
+                     bar_offset=bar_offset, bar_offset_known=bar_known,
+                     source_rate=rate, source_subtype=info.subtype,
+                     invalid_samples=invalid_samples)
     bpm, confidence = estimate_bpm(audio)
     offset, beat_conf, refined = estimate_beat_grid(audio, bpm)
     if beat_conf >= GRID_CONFIDENT and refined:
@@ -164,7 +172,9 @@ def load_track(path, cache=None):
                              key=key, camelot=camelot, key_confidence=key_conf,
                              beat_confidence=beat_conf, bar_offset=0))
     return Track(str(Path(path).resolve()), audio, peaks, bpm, confidence,
-                 offset, beat_conf, key, camelot, key_conf)
+                 offset, beat_conf, key, camelot, key_conf,
+                 source_rate=rate, source_subtype=info.subtype,
+                 invalid_samples=invalid_samples)
 
 # Peak data (pass 24, user report 2026-11-27: 「波形がまだガタガタの
 # まま」). Passes up to 23 split the whole track into at most 1400
@@ -399,7 +409,11 @@ class _OnePole:
     def run(self, x, alpha=None):
         if not len(x): return x.astype(np.float64)
         if alpha is None:
-            alpha = np.full(len(x), self.alpha)
+            a = self.alpha
+            y, _ = lfilter([a], [1, -(1-a)], x, axis=0,
+                           zi=((1-a)*self.state)[None, :])
+            self.state = y[-1].copy()
+            return y
         # Only parameter transitions require sample-wise coefficient changes.
         changed = np.flatnonzero(np.diff(alpha))
         prefix = int(changed[-1]+2) if len(changed) else 0
@@ -1034,18 +1048,19 @@ class Engine:
     def _process_deck(self, d, cur, block, frames):
         x = block.astype(np.float64)
         eq = [cur[k + '_arr'][:frames, None] for k in ('eq_low','eq_mid','eq_high')]
+        # Keep crossover history warm even while the dry signal bypasses it.
+        # Otherwise neutral first samples get processed or discarded solely
+        # according to callback length, causing an activation transient.
+        if d['_lp_low'] is None:
+            d['_lp_low'], d['_lp_high'] = _OnePole(200), _OnePole(4000)
+        low = d['_lp_low'].run(x)
+        upper = d['_lp_high'].run(x)
         if any(np.any(g != 1) for g in eq):
-            if d['_lp_low'] is None:
-                d['_lp_low'], d['_lp_high'] = _OnePole(200), _OnePole(4000)
-            low = d['_lp_low'].run(x)
-            upper = d['_lp_high'].run(x)
             x = low*eq[0] + (upper-low)*eq[1] + (x-upper)*eq[2]
-        else:
-            d['_lp_low'] = d['_lp_high'] = None
         f = cur['filter_arr'][:frames]
+        if d['_lp_filter'] is None:
+            d['_lp_filter'], d['_hp_filter'] = _OnePole(20000), _OnePole(20)
         if np.any(f != 0.5):
-            if d['_lp_filter'] is None:
-                d['_lp_filter'], d['_hp_filter'] = _OnePole(20000), _OnePole(20)
             low_cut = 100 * 200**(np.minimum(f, .5)*2)
             high_cut = 20 * 200**(np.maximum(f-.5, 0)*2)
             low = d['_lp_filter'].run(x, 1-np.exp(-2*np.pi*low_cut/RATE))
@@ -1054,7 +1069,8 @@ class Engine:
             filtered = np.where((f < .5)[:,None], low, high)
             x = x*(1-wet) + filtered*wet
         else:
-            d['_lp_filter'] = d['_hp_filter'] = None
+            d['_lp_filter'].run(x)
+            d['_hp_filter'].run(x)
         return x.astype('float32')
 
     def _read_deck_stretched(self, d, frames):
@@ -1093,10 +1109,25 @@ class Engine:
         return block
 
     def _read_deck(self, d, frames):
-        if d['key_lock']:
+        # P0: unity-rate playback must not visit WSOLA. Its correlation
+        # search can choose a different offset even without a tempo change
+        # (measured music null-test SNR ~22 dB). This also preserves the
+        # first samples instead of fading them through the Hann window.
+        if d['key_lock'] and abs(d['rate'] - 1.0) > 1e-12:
             return self._read_deck_stretched(d, frames)
+        d['_stretch'] = None
         audio = d['track'].audio
         rate = d['rate']
+        # A slice at integer unity position is already the exact PCM needed;
+        # avoid indices, two gathers and float64 interpolation in every
+        # hardware callback. Wrapped/fractional reads keep the general path.
+        if rate == 1.0 and not d['loop_active'] and float(d['position']).is_integer():
+            start = int(d['position'])
+            end = min(start + frames, len(audio))
+            d['position'] = end
+            if end >= len(audio):
+                d['playing'] = False
+            return audio[start:end]
         indices = d['position'] + rate*np.arange(frames)
         loop = d['loop_active'] and d['loop_end'] is not None
         if loop:

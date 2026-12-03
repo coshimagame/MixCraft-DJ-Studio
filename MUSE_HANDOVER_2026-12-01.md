@@ -1,5 +1,9 @@
 # MUSE引き継ぎ — MixAble 音声 / Live修復
 
+**最新の最優先事項は [P0_AUDIO_2026-12-03.md](P0_AUDIO_2026-12-03.md)。**
+ユーザーから全出力共通の大量雑音報告があり、P0調査・修正を開始しました。
+以下のASIO API正常記録は音質保証ではありません。
+
 最終更新: 2026-12-02。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
 
 ユーザーの願いは「MixAbleで本番のDJプレイを行い、フェーダーや5つのノブの

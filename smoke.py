@@ -50,6 +50,7 @@ def schedule(app,window,directory,hardware):
             callback_max_ms=1000*window.callback_max_seconds,
             block_budget_ms=512/RATE*1000,
             scope='synthetic audio, output API latency; not physical end-to-end latency')
+        result['audio_quality_diagnostics'] = window.audio_diagnostic_snapshot()
         window.grab().save(str(directory/'screenshot.png'))
         window.journal.drain(window.engine)
         window.journal.export(directory/'events.json')

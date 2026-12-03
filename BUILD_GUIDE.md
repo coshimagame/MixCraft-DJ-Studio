@@ -1,5 +1,9 @@
 # Build guide
 
+2026-12-03: P0修正候補は `python -m pytest -q tests/test_audio_quality.py` で
+音響回帰を検証できます。通常の全体テストにも含まれます。
+実機負荷・聴感はCIで代替できません。P0_AUDIO_2026-12-03.md の未完了事項を維持してください。
+
 Windows x64 / **Python 3.12**。PowerShell:
 
 ```powershell

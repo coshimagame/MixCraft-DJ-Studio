@@ -333,6 +333,8 @@ class MidiController:
         """Execute one normalized message against the window.
         Public so tests (and future input sources) can drive it
         directly."""
+        if getattr(self.window, '_diagnostic_busy', False):
+            return
         intent = translate(*message)
         if intent is None:
             return

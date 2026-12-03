@@ -401,7 +401,7 @@ def test_explicit_rb_asio_uses_native_rate_and_cue(_qapp, monkeypatch):
         assert fake.calls[0]['device'] == 1
         assert fake.calls[0]['samplerate'] == 44100
         assert fake.calls[0]['extra_settings'] == ('asio', (0, 1, 2, 3))
-        assert isinstance(fake.calls[0]['callback'],
+        assert isinstance(fake.calls[0]['callback'].callback,
                           appmod._NativeRateCallback)
     finally:
         win.close()

@@ -37,6 +37,7 @@ DEFAULT_LANG = "jp"
 LANGS = ("en", "jp")
 
 STRINGS = {
+    'audio_settings': {'en': 'AUDIO DIAGNOSTICS', 'jp': '音声設定・診断'},
     # --- transport / deck info ------------------------------------
     "load": {"en": "LOAD", "jp": "読込"},
     "play": {"en": "▶ PLAY", "jp": "▶ 再生"},
