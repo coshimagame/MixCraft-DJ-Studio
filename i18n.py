@@ -276,9 +276,9 @@ STRINGS = {
     # --- status bar -------------------------------------------------
     "ready": {"en": "Ready", "jp": "準備完了"},
     "audio_active": {
-        "en": "Audio active • {device} • {host} • 48 kHz / 512 frames "
+        "en": "Audio active • {device} • {host} • output {rate} kHz / buffer {buffer} "
               "• latency {ms} ms (reported) • autosaving actions",
-        "jp": "音声アクティブ • {device} • {host} • 48 kHz / 512 frames "
+        "jp": "音声アクティブ • {device} • {host} • 出力 {rate} kHz / バッファ {buffer} "
               "• レイテンシ {ms} ms（報告値）• 操作を自動保存中",
     },
     # Pass 23: the chosen output would not open — the app fell

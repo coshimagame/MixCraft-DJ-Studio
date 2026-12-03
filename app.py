@@ -2879,9 +2879,12 @@ class Window(QMainWindow):
             note = 'no_cue'
         self._status_fn = lambda lang, h=host_display, \
                 d=device_name or 'system default', \
-                ms=f'{latency_ms:.0f}', n=note: \
+                ms=f'{latency_ms:.0f}', n=note, \
+                rate=getattr(self.stream, 'samplerate', RATE), \
+                block=getattr(self.stream, 'blocksize', 0): \
             i18n.tr('audio_active', lang).format(host=h, device=d,
-                                                 ms=ms) \
+                ms=ms, rate=f'{rate/1000:g}', buffer=str(block) if block else
+                ('デバイス指定' if lang == 'jp' else 'host-selected')) \
             + (' • ' + i18n.tr('audio_cue_on', lang) if n == 'cue'
                else ' • ' + i18n.tr('audio_no_cue', lang)
                if n == 'no_cue' else '')
