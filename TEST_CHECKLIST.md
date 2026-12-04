@@ -1,5 +1,12 @@
 # Test checklist
 
+## 2026-12-04 — 実機試験停止
+
+Windowsカーネル障害0x139を確認。以下は過去の試験履歴であり、起動の安全性を保証しない。
+sounddevice importやWindow(audio=False)もバックエンド初期化/列挙を含むため、
+ユーザーのPCでpytest/smoke/アプリを再実行しない。
+[障害記録](KERNEL_INCIDENT_2026-12-04.md) を先に読む。
+
 ## 2026-12-03 — P0音響回帰
 - [x] 全体555 passed / 1 skipped / 既存Qt警告3件
 - [x] 原音一致、各音源形式、FFT折り返し、正弦波残差、DC、左右分離、変則ブロック
