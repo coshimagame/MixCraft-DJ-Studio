@@ -153,6 +153,7 @@ def rig(window):
     backend = FakeBackend()
     ctl = MidiController(window, backend=backend)
     window.midi = ctl
+    ctl.connect()
     yield window, backend, ctl
     ctl.close()
     window.monitor_deck = None
@@ -164,7 +165,7 @@ def _journal_actions(window):
     return [(e['action'], e['deck']) for e in window.journal.history]
 
 
-def test_connect_announces_and_retries(rig):
+def test_connect_announces_and_requires_manual_retry(rig):
     window, backend, ctl = rig
     ctl.poll(now=100.0)
     assert ctl.connected
@@ -172,13 +173,15 @@ def test_connect_announces_and_retries(rig):
     # A missing device stays disconnected and the first scan says so.
     backend2 = FakeBackend(inputs=('Some Other Device',))
     ctl2 = MidiController(window, backend=backend2)
-    ctl2.poll(now=100.0)
+    ctl2.connect()
     assert not ctl2.connected
     assert window._status_fn(window.lang) == 'DDJ-RB 未接続'
     scans = backend2.scans
     ctl2.poll(now=101.0)          # inside the retry interval: no rescan
     assert backend2.scans == scans
     ctl2.poll(now=104.0)          # past it: rescans
+    assert backend2.scans == scans
+    ctl2.connect()
     assert backend2.scans > scans
     ctl2.close()
 

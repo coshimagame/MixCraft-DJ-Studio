@@ -30,7 +30,9 @@ def schedule(app,window,directory,hardware):
     window.decks[0].controls['filter'].setValue(65)
     window.decks[1].controls['eq_high'].setValue(40)
     window.decks[1].controls['filter'].setValue(35)
-    if hardware: window.start_audio()
+    if hardware:
+        window.start_audio()
+        window.midi.connect()
     if not hardware: window.engine.render(512)
     window.engine.command('play',0,True)
     window.engine.command('play',1,True)
@@ -38,7 +40,7 @@ def schedule(app,window,directory,hardware):
         if not hardware:
             for _ in range(200): window.engine.render(512)
         window.tick()
-        result=dict(audio_inventory=_audio_inventory(),
+        result=dict(audio_inventory=_audio_inventory() if hardware else {'not_initialized': True},
             audio_device=getattr(window,'audio_device_name',''),
             midi_available=bool(getattr(window,'midi',None) and window.midi.available),
             frames=window.engine.frame,peak=window.engine.peak,
@@ -50,6 +52,7 @@ def schedule(app,window,directory,hardware):
             callback_max_ms=1000*window.callback_max_seconds,
             block_budget_ms=512/RATE*1000,
             scope='synthetic audio, output API latency; not physical end-to-end latency')
+        result['audio_quality_diagnostics'] = window.audio_diagnostic_snapshot()
         window.grab().save(str(directory/'screenshot.png'))
         window.journal.drain(window.engine)
         window.journal.export(directory/'events.json')

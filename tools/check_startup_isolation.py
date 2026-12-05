@@ -1,0 +1,261 @@
+"""Stdlib-only checks. Never import app, Qt, engine, audio or MIDI backends.
+
+Selected Python methods are compiled from their actual source AST with inert
+dependencies. Full GUI integration runs only on CI under the import guard.
+"""
+import ast
+import importlib.abc
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from contextlib import contextmanager
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+class HardwareImport(BaseException):
+    pass
+
+
+class Deny(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'app', 'engine', 'PySide6', 'sounddevice',
+                '_sounddevice_data', '_sounddevice', 'mido', 'rtmidi'}:
+            raise HardwareImport(fullname)
+
+
+sys.meta_path.insert(0, Deny())
+from device_journal import DeviceCleanupError, DeviceJournal
+import i18n
+
+APP = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
+WINDOW = next(node for node in APP.body if isinstance(node, ast.ClassDef) and node.name == 'Window')
+
+
+@contextmanager
+def scratch():
+    parent = ROOT / '.pytest_cache' / 'device-isolation'
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as directory:
+        # Validate the automatically removed directory before yielding it.
+        assert Path(directory).resolve().is_relative_to(parent.resolve())
+        yield directory
+
+
+def calls(node):
+    return {getattr(call.func, 'attr', getattr(call.func, 'id', ''))
+            for call in ast.walk(node) if isinstance(call, ast.Call)}
+
+
+def window_methods(names):
+    namespace = {'i18n': i18n, 'sd': None}
+    selected = [node for node in WINDOW.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    compile_tree = ast.Module(body=[ast.ClassDef(name='WindowMethods', bases=[], keywords=[],
+        body=selected, decorator_list=[])], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(compile_tree), str(ROOT / 'app.py'), 'exec'), namespace)
+    return namespace['WindowMethods']
+
+
+def midi_namespace():
+    tree = ast.parse((ROOT / 'midi_input.py').read_text(encoding='utf-8-sig'))
+    tree.body = [node for node in tree.body
+                 if not (isinstance(node, ast.ImportFrom) and node.module == 'engine')]
+    namespace = {'RATE': 48000}
+    exec(compile(tree, str(ROOT / 'midi_input.py'), 'exec'), namespace)
+    return namespace
+
+
+class SourceIsolation(unittest.TestCase):
+    def test_all_sources_parse_without_execution(self):
+        for path in ROOT.glob('*.py'):
+            ast.parse(path.read_text(encoding='utf-8-sig'), filename=str(path))
+
+    def test_constructor_has_no_driver_calls(self):
+        constructor = next(n for n in WINDOW.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+        forbidden = {'start_audio', '_ensure_audio_backend', '_enable_bundled_asio',
+                     'query_devices', 'query_hostapis', 'refresh_audio_devices'}
+        self.assertFalse(calls(constructor) & forbidden)
+        for node in APP.body:
+            if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                self.assertFalse(calls(node) & {'_enable_bundled_asio', '_import_audio_backend'})
+                for item in ast.walk(node):
+                    if isinstance(item, ast.Import):
+                        self.assertNotIn('sounddevice', [a.name for a in item.names])
+
+    def test_export_and_timer_cannot_connect(self):
+        for name in ('export_diagnostics', '_maybe_retry_audio', 'tick'):
+            method = next(n for n in WINDOW.body if isinstance(n, ast.FunctionDef) and n.name == name)
+            self.assertFalse(calls(method) & {'start_audio', 'refresh_audio_devices', '_ensure_audio_backend'})
+
+
+class JournalChecks(unittest.TestCase):
+    def test_begin_is_durable_before_call_and_exception_is_recorded(self):
+        with scratch() as directory:
+            journal = DeviceJournal(directory)
+            path = Path(directory) / 'device-lifecycle.jsonl'
+            self.assertFalse(path.exists())
+            def fail():
+                self.assertEqual(json.loads(path.read_text())['phase'], 'begin')
+                raise ValueError('fake driver failure')
+            with self.assertRaises(ValueError):
+                journal.run('test.open', fail)
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual([r['phase'] for r in records], ['begin', 'error'])
+            self.assertEqual(records[0]['token'], records[1]['token'])
+
+    def test_failed_intent_write_prevents_driver_call(self):
+        journal = DeviceJournal('unused')
+        def fail(*args, **kwargs):
+            raise OSError('disk unavailable')
+        journal.write = fail
+        attempts = []
+        with self.assertRaises(OSError):
+            journal.run('test.open', lambda: attempts.append(1))
+        self.assertEqual(attempts, [])
+
+    def test_failed_completion_write_releases_acquired_resource(self):
+        journal = DeviceJournal('unused')
+        def write(operation, phase, token, **kwargs):
+            if phase == 'complete':
+                raise OSError('disk full')
+        journal.write = write
+        closed = []
+        with self.assertRaises(OSError):
+            journal.run('test.open', lambda: 'port', cleanup=closed.append)
+        self.assertEqual(closed, ['port'])
+
+    def test_failed_cleanup_preserves_handle_for_fault_latch(self):
+        journal = DeviceJournal('unused')
+        def write(operation, phase, token, **kwargs):
+            if phase == 'complete':
+                raise OSError('disk full')
+        def cleanup(resource):
+            raise OSError('close failed')
+        journal.write = write
+        with self.assertRaises(DeviceCleanupError) as caught:
+            journal.run('test.open', lambda: 'port', cleanup=cleanup)
+        self.assertEqual(caught.exception.resource, 'port')
+
+
+class AudioControlChecks(unittest.TestCase):
+    def rig(self):
+        cls = window_methods({'start_audio', '_release_stream', '_maybe_retry_audio'})
+        win = cls()
+        win._closing = win._audio_busy = win._audio_close_failed = False
+        win._recording = win._diagnostic_busy = False
+        win._failed_audio_streams = []
+        win._apply_status = lambda: None
+        win.calls = []
+        win._ensure_audio_backend = lambda: win.calls.append('import')
+        win._start_audio_once = lambda: win.calls.append('open')
+        return win
+
+    def test_closed_busy_and_faulted_windows_never_open(self):
+        for flag in ('_closing', '_audio_busy', '_audio_close_failed', '_recording', '_diagnostic_busy'):
+            win = self.rig()
+            setattr(win, flag, True)
+            win.start_audio()
+            self.assertEqual(win.calls, [], flag)
+
+    def test_failed_connect_never_retries_on_timer(self):
+        win = self.rig()
+        def fail():
+            win.calls.append('open')
+            raise OSError('busy')
+        win._start_audio_once = fail
+        win.start_audio()
+        for at in range(100):
+            win._maybe_retry_audio(at)
+        self.assertEqual(win.calls, ['import', 'open'])
+        self.assertFalse(win._audio_busy)
+
+    def test_stop_failure_still_closes_and_latches_fault(self):
+        win = self.rig()
+        with scratch() as directory:
+            win.device_journal = DeviceJournal(directory)
+            def stop():
+                raise OSError('stop failed')
+            stream = SimpleNamespace(stop=stop, close=lambda: win.calls.append('close'))
+            win._release_stream(stream, 'master')
+            self.assertTrue(win._audio_close_failed)
+            win.start_audio()
+            self.assertEqual(win.calls, ['close'])
+
+
+class FakeMidi:
+    available = True
+    def __init__(self):
+        self.scans = self.opens = 0
+        self.fail = False
+        self.port = SimpleNamespace(close=lambda: None)
+    def input_names(self):
+        self.scans += 1
+        return ['DDJ-RB']
+    def output_names(self):
+        return []
+    def open_input(self, name, callback):
+        self.opens += 1
+        self.callback = callback
+        if self.fail:
+            raise OSError('port busy')
+        return self.port
+
+
+class MidiChecks(unittest.TestCase):
+    def rig(self, backend=None):
+        namespace = midi_namespace()
+        window = SimpleNamespace(_closing=False, _apply_status=lambda: None)
+        return namespace, namespace['MidiController'](window, backend=backend)
+
+    def test_construction_poll_and_close_do_not_import_backend(self):
+        _, controller = self.rig()
+        for at in range(100):
+            controller.poll(at)
+        controller.close()
+        controller.connect()
+        self.assertIsNone(controller.backend)
+
+    def test_manual_connection_once_and_no_retry_after_failure(self):
+        backend = FakeMidi()
+        backend.fail = True
+        _, controller = self.rig(backend)
+        controller.poll(0)
+        self.assertEqual(backend.scans, 0)
+        controller.connect()
+        for at in range(100):
+            controller.poll(at)
+        self.assertEqual((backend.scans, backend.opens), (1, 1))
+        backend.fail = False
+        controller.connect()
+        self.assertTrue(controller.connected)
+        controller.close()
+
+    def test_stale_callbacks_cannot_survive_disconnect(self):
+        backend = FakeMidi()
+        _, controller = self.rig(backend)
+        controller.connect()
+        callback = backend.callback
+        controller.disconnect()
+        controller.connect()
+        callback(('cc', 0, 7, 100))
+        self.assertFalse(controller._queue)
+        controller.close()
+
+    def test_failed_close_blocks_new_ports(self):
+        backend = FakeMidi()
+        _, controller = self.rig(backend)
+        controller.connect()
+        def fail():
+            raise OSError('close failed')
+        backend.port.close = fail
+        controller.disconnect()
+        controller.connect()
+        self.assertEqual(backend.opens, 1)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

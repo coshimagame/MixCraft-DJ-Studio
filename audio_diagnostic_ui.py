@@ -1,0 +1,181 @@
+"""On-demand audio settings/diagnostics; decoding stays on the worker pool."""
+import json
+from pathlib import Path
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+    QComboBox, QPushButton, QSlider, QPlainTextEdit, QFileDialog, QCheckBox)
+from audio_diagnostics import prepare_original
+
+
+class AudioDiagnosticDialog(QDialog):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.future = None
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.resize(730, 600)
+        self.setWindowTitle(self.trtext('Audio settings / diagnostics', '音声設定・診断'))
+        layout = QVBoxLayout(self)
+        connection = QHBoxLayout()
+        for english, japanese, callback in (
+            ('Scan outputs', '出力を検索', owner.refresh_audio_devices),
+            ('Connect audio', '音声を接続', owner.start_audio),
+            ('Disconnect audio', '音声を切断', owner.disconnect_audio),
+            ('Connect MIDI', 'MIDIを接続', owner.midi.connect),
+            ('Disconnect MIDI', 'MIDIを切断', owner.midi.disconnect),
+        ):
+            button = QPushButton(self.trtext(english, japanese))
+            button.clicked.connect(callback)
+            connection.addWidget(button)
+        layout.addLayout(connection)
+        connection_note = QLabel(self.trtext(
+            'Outputs appear in the main device selector after Scan outputs. '
+            'Connection is manual; a failed attempt does not retry.',
+            '検索した出力はメイン画面のデバイス選択欄に表示されます。'
+            '接続は手動です。失敗後の自動再試行は行いません。'))
+        connection_note.setWordWrap(True)
+        layout.addWidget(connection_note)
+        self.exclusive = QCheckBox(self.trtext('WASAPI exclusive (next connection)', 'WASAPI排他（次回の接続から）'))
+        self.exclusive.setChecked(owner.audio_exclusive)
+        self.exclusive.toggled.connect(lambda value: setattr(owner, 'audio_exclusive', value))
+        layout.addWidget(self.exclusive)
+        info = QLabel(self.trtext(
+            'Original audition decodes the selected deck file again and converts once to the device rate. '
+            'DJ playback pauses. EQ, filter, gain, crossfader, sync, tempo, key lock and auto mix are bypassed. '
+            'This audition is separate from performance recording. Output level below is manual.',
+            '原音試聴は選択したデッキの曲を読み直し、必要な場合だけ出力レートへ1回変換します。'
+            'DJ再生を一時停止し、EQ・FILTER・GAIN・クロスフェーダー・同期・BPM変更・'
+            'キー・ロック・自動ミックスを通しません。演奏記録とは独立した試聴です。下の音量は手動調整です。'))
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        row = QHBoxLayout()
+        self.deck = QComboBox()
+        self.deck.addItems(['DECK A', 'DECK B'])
+        self.bus = QComboBox()
+        self.bus.addItems(['MASTER 1/2', 'CUE 3/4'])
+        self.play = QPushButton(self.trtext('Play original', '原音を試聴'))
+        self.stop = QPushButton(self.trtext('Stop original', '原音試聴を停止'))
+        self.play.clicked.connect(self.start_original)
+        self.stop.clicked.connect(self.stop_original)
+        for widget in (self.deck, self.bus, self.play, self.stop):
+            row.addWidget(widget)
+        layout.addLayout(row)
+        levelrow = QHBoxLayout()
+        self.level_label = QLabel()
+        self.level = QSlider(Qt.Orientation.Horizontal)
+        self.level.setRange(0, 100)
+        self.level.setValue(25)
+        self.level.valueChanged.connect(self.change_level)
+        levelrow.addWidget(self.level_label)
+        levelrow.addWidget(self.level)
+        layout.addLayout(levelrow)
+        self.change_level(25)
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details)
+        save = QPushButton(self.trtext('Save diagnostic JSON', '診断JSONを保存'))
+        save.clicked.connect(self.save_report)
+        layout.addWidget(save)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(250)
+        self.refresh()
+
+    def trtext(self, english, japanese):
+        return japanese if self.owner.lang == 'jp' else english
+
+    def change_level(self, value):
+        self.level_label.setText(self.trtext('Diagnostic level', '診断音量') + f': {value}%')
+        if self.owner.diagnostic_original is not None:
+            self.owner.diagnostic_original.level = value / 100
+
+    def start_original(self):
+        if self.owner._recording:
+            self.message.setText(self.trtext('Stop WAV recording before diagnosis.', '先にWAV録音を停止してください。'))
+            return
+        track = self.owner.decks[self.deck.currentIndex()].wave.track
+        if track is None:
+            self.message.setText(self.trtext('Load a track on the selected deck first.', '選択したデッキに曲を読み込んでください。'))
+            return
+        stream = self.owner.stream
+        if stream is None or not stream.active:
+            self.message.setText(self.trtext('Connect audio explicitly before auditioning.', '先に「音声を接続」を操作してください。'))
+            return
+        if self.bus.currentIndex() == 1 and stream.channels < 4:
+            self.message.setText(self.trtext('CUE diagnosis requires a single 4-channel stream.', 'CUE原音試聴にはDDJ-RB ASIOなどの4ch出力が必要です。'))
+            return
+        self.stop_original()
+        self.owner._diagnostic_busy = True
+        with self.owner._cue_lock:
+            self.owner._cue_fifo.clear()
+        self.owner.engine.command('stop_preview')
+        for deck in (0, 1):
+            self.owner.engine.command('play', deck, False)
+        self.play.setEnabled(False)
+        self.future = self.owner.pool.submit(prepare_original, track.path, stream.samplerate)
+        self.message.setText(self.trtext('Preparing native-rate PCM…', '出力レートのPCMを準備中…'))
+
+    def stop_original(self):
+        if self.future is not None:
+            self.future.cancel()
+            self.future = None
+        self.owner.diagnostic_original = None
+        self.owner._diagnostic_busy = False
+        self.play.setEnabled(True)
+
+    def refresh(self):
+        if self.future is not None and self.future.done():
+            future, self.future = self.future, None
+            try:
+                original = future.result()
+                if self.owner.stream is None or int(round(self.owner.stream.samplerate)) != original.output_rate:
+                    raise RuntimeError(self.trtext('Output changed; start diagnosis again.', '出力が変更されました。診断を再開してください。'))
+                original.level = self.level.value() / 100
+                original.bus = self.bus.currentIndex() * 2
+                self.owner.diagnostic_original = original
+                self.message.setText(self.trtext('Original PCM audition — DJ processing bypassed.', '原音PCMを試聴中 — DJ音声加工はバイパス中'))
+            except Exception as exc:
+                self.stop_original()
+                self.message.setText(str(exc))
+        original = self.owner.diagnostic_original
+        if original is not None and original.finished:
+            self.stop_original()
+            self.message.setText(self.trtext('Original audition finished. DJ playback remains paused.', '原音試聴が終了しました。DJ再生は一時停止のままです。'))
+        report = self.owner.audio_diagnostic_snapshot()
+        meter = report['telemetry']
+        self.summary.setText(self.trtext(
+            '{device} / {host}\nOutput: {rate} Hz | Actual block: {frames} frames\n'
+            'Callback p99/max: {p99:.2f}/{maximum:.2f} ms | Deadline misses: {late} | Underruns: {under}\n'
+            'Driver-reported latency is not measured physical latency. Zero underruns alone does not prove clean audio.',
+            '{device} / {host}\n出力: {rate} Hz｜実際のブロック: {frames} フレーム\n'
+            '処理時間 p99/最大: {p99:.2f}/{maximum:.2f} ms｜時間超過: {late} 回｜アンダーラン: {under} 回\n'
+            'ドライバー申告の遅延と実測した物理遅延は異なります。アンダーラン0だけでは音質正常とは判定できません。'
+        ).format(device=report['device'],host=report['hostapi'],rate=report['output_rate'],
+                 frames=meter['last_buffer_frames'],p99=meter['callback_p99_ms'],
+                 maximum=meter['callback_max_ms'],late=meter['deadline_misses'],
+                 under=meter['output_underflows']))
+        # Preserve scroll position while refreshing measurements.
+        scroll = self.details.verticalScrollBar().value()
+        self.details.setPlainText(json.dumps(report, ensure_ascii=False, indent=2))
+        self.details.verticalScrollBar().setValue(scroll)
+
+    def save_report(self):
+        path, _ = QFileDialog.getSaveFileName(self, self.trtext('Save diagnostics', '診断を保存'),
+                                            'MixAble-audio-quality.json', 'JSON (*.json)')
+        if path:
+            try:
+                Path(path).write_text(json.dumps(self.owner.audio_diagnostic_snapshot(), ensure_ascii=False, indent=2), encoding='utf-8')
+                self.message.setText(path)
+            except OSError as exc:
+                self.message.setText(str(exc))
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        self.stop_original()
+        event.accept()

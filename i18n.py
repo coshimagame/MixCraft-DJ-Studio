@@ -37,6 +37,7 @@ DEFAULT_LANG = "jp"
 LANGS = ("en", "jp")
 
 STRINGS = {
+    'audio_settings': {'en': 'AUDIO DIAGNOSTICS', 'jp': '音声設定・診断'},
     # --- transport / deck info ------------------------------------
     "load": {"en": "LOAD", "jp": "読込"},
     "play": {"en": "▶ PLAY", "jp": "▶ 再生"},
@@ -254,7 +255,10 @@ STRINGS = {
     "midi_connected": {"en": "DDJ-RB connected", "jp": "DDJ-RB 接続済み"},
     "midi_disconnected": {"en": "DDJ-RB not connected", "jp": "DDJ-RB 未接続"},
     "device_default": {"en": "SYSTEM DEFAULT", "jp": "システム既定"},
-    "apply": {"en": "APPLY", "jp": "適用"},
+    "apply": {"en": "CONNECT AUDIO", "jp": "音声を接続"},
+    "audio_disconnected": {"en": "Audio disconnected — connect explicitly in settings", "jp": "音声は未接続です。設定から手動で接続してください"},
+    "audio_close_failed": {"en": "Device teardown failed. Further connections are blocked in this session.", "jp": "機器の終了処理に失敗しました。このセッションでは再接続を停止します。"},
+    "audio_stop_first": {"en": "Stop recording / original audition before changing the output.", "jp": "出力を変更する前に録音・原音試聴を停止してください。"},
     # --- set list / mix timer ---------------------------------------
     "setlist_caption": {"en": "SET LIST", "jp": "セットリスト"},
     # Pass 16: the mix timer's 'remaining' / 'over' captions left
@@ -275,9 +279,9 @@ STRINGS = {
     # --- status bar -------------------------------------------------
     "ready": {"en": "Ready", "jp": "準備完了"},
     "audio_active": {
-        "en": "Audio active • {device} • {host} • 48 kHz / 512 frames "
+        "en": "Audio active • {device} • {host} • output {rate} kHz / buffer {buffer} "
               "• latency {ms} ms (reported) • autosaving actions",
-        "jp": "音声アクティブ • {device} • {host} • 48 kHz / 512 frames "
+        "jp": "音声アクティブ • {device} • {host} • 出力 {rate} kHz / バッファ {buffer} "
               "• レイテンシ {ms} ms（報告値）• 操作を自動保存中",
     },
     # Pass 23: the chosen output would not open — the app fell

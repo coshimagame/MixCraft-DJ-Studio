@@ -34,6 +34,41 @@ pass-36 export shows which topology was available and tried.
 """
 
 
+class OutputInventory:
+    """One strict device-table read, reused by the legacy pure selectors.
+
+    A failed enumeration must not look like an empty table and silently send
+    an open request to a different host. The selectors never rescan hardware.
+    """
+    def __init__(self, hosts, devices, default=None):
+        self.hosts, self.devices, self.default = hosts, devices, default
+
+    @classmethod
+    def capture(cls, audio, include_default=False):
+        hosts = [dict(host) for host in audio.query_hostapis()]
+        devices = [dict(device) for device in audio.query_devices()]
+        for device in devices:
+            host = device['hostapi']
+            if not isinstance(host, int) or not 0 <= host < len(hosts):
+                raise ValueError('Invalid output host index')
+            if not isinstance(device['name'], str) or device['max_output_channels'] < 0:
+                raise ValueError('Invalid output device record')
+            if not isinstance(hosts[host]['name'], str):
+                raise ValueError('Invalid host name')
+        default = dict(audio.query_devices(kind='output')) if include_default else None
+        return cls(hosts, devices, default)
+
+    def query_hostapis(self):
+        return self.hosts
+
+    def query_devices(self, device=None, kind=None):
+        if kind == 'output':
+            if self.default is None:
+                raise ValueError('No system default captured')
+            return self.default
+        return self.devices[device] if device is not None else self.devices
+
+
 def rb_name_match(name, hostapi=''):
     """Is this output device the DDJ-RB (pass 25 broadening)?
 

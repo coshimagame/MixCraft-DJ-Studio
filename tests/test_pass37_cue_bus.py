@@ -305,7 +305,7 @@ def test_start_audio_paired_opens_two_streams(_qapp, monkeypatch):
 
 
 @pytestmark_qt
-def test_start_audio_paired_cue_failure_falls_through(_qapp,
+def test_paired_cue_failure_closes_master_without_fallback(_qapp,
                                                       monkeypatch):
     fake = _FakeSDTable([_device('DDJ-RB', 1),
                          _device('DDJ-RB', 1),
@@ -313,9 +313,10 @@ def test_start_audio_paired_cue_failure_falls_through(_qapp,
     win = _window_with(fake, monkeypatch)
     try:
         win.start_audio()
-        # The pair cannot live without its cue endpoint; the
-        # ladder degrades to the RB master-only rung, honestly.
-        assert win.audio_mode == 'master_only'
+        # A partial pair is closed; there is no silent topology downgrade.
+        assert win.audio_mode is None
+        assert win.stream is None
+        assert [call['device'] for call in fake.calls] == [0, 1]
         assert win._cue_live is False
         assert win.cue_stream is None
     finally:
@@ -401,14 +402,14 @@ def test_explicit_rb_asio_uses_native_rate_and_cue(_qapp, monkeypatch):
         assert fake.calls[0]['device'] == 1
         assert fake.calls[0]['samplerate'] == 44100
         assert fake.calls[0]['extra_settings'] == ('asio', (0, 1, 2, 3))
-        assert isinstance(fake.calls[0]['callback'],
+        assert isinstance(fake.calls[0]['callback'].callback,
                           appmod._NativeRateCallback)
     finally:
         win.close()
 
 
 @pytestmark_qt
-def test_rb_asio_failed_start_releases_stream_before_retry(_qapp, monkeypatch):
+def test_rb_asio_failed_start_releases_stream_before_manual_retry(_qapp, monkeypatch):
     class FailedStart(_FakeStream):
         closed = False
         def start(self):
@@ -432,6 +433,10 @@ def test_rb_asio_failed_start_releases_stream_before_retry(_qapp, monkeypatch):
     try:
         win.start_audio()
         assert fake.failed.closed
+        assert win.stream is None
+        assert len(fake.calls) == 1
+        win.start_audio()
+        assert len(fake.calls) == 2
         assert win.stream is not None and win._cue_live
     finally:
         win.close()
