@@ -1,9 +1,30 @@
 # Test checklist
 
+## 2026-12-05 — 起動分離を機器なしで検証
+
+**使用・配布停止を継続。以下はカーネル障害の解消や実機安全性の確認ではない。**
+
+- [x] 標準ライブラリだけの隔離検証14件成功（このPCとGitHub Windows）
+- [x] GitHub Windows: 562 passed / 1 skipped / 既存Qt非推奨警告3件
+- [x] テスト収集時からsounddevice/PortAudio・mido/RtMidiの実importを禁止
+- [x] Window(audio=True)、待機、設定表示、診断保存、終了で未接続を維持
+- [x] 失敗時に別デバイス・別形式を連続で開かず、MIDI接続でも音声を再接続しない
+- [x] 検索失敗時のフォールバック禁止、部分接続の解放、stop失敗でもclose実施
+- [x] 接続記録の保存失敗・ハンドル解放失敗時の保護と、古いMIDIコールバックの破棄
+- [x] 既存のDSP・フェーダー/ノブの記録・ALS回帰をスタブ環境で維持
+- [ ] 配布パッケージの起動分離・手動接続の実機検証（現在保留）
+- [ ] 根本原因の特定、音質P0・長時間運用・物理MASTER/CUE確認
+
+成功した実装・確認画像コミット: `9908b2f`。
+[Windows CI結果](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47473971254)。
+確認画像は同runの `MixAble-isolated-ui-evidence`（PNG2枚、exeなし）。
+このPCではアプリ・Qt・実機バックエンドを起動していない。
+実装の範囲とMUSE向け注意事項は [起動分離](STARTUP_ISOLATION_2026-12-05.md)。
+
 ## 2026-12-04 — 実機試験停止
 
 Windowsカーネル障害0x139を確認。以下は過去の試験履歴であり、起動の安全性を保証しない。
-sounddevice importやWindow(audio=False)もバックエンド初期化/列挙を含むため、
+障害発生時の版はsounddevice importやWindow(audio=False)もバックエンド初期化/列挙を含むため、
 ユーザーのPCでpytest/smoke/アプリを再実行しない。
 [障害記録](KERNEL_INCIDENT_2026-12-04.md) を先に読む。
 
@@ -11,7 +32,7 @@ sounddevice importやWindow(audio=False)もバックエンド初期化/列挙を
 - [x] 保存済みダンプと一致する公開シンボルで、USBXHCI→WDF要求管理の停止箇所を確認
 - [x] ドライバーのロードと原因の確定を区別し、DPC文脈・小型ダンプの不足を記録
 - [ ] 原因となったUSB要求/機器、破損を起こした処理の特定
-- [ ] 音声/MIDIに触れない起動経路の実装・隔離環境での検証
+- [x] 音声/MIDIに触れない起動経路の実装・隔離環境での検証（12/05、実機確認は含まない）
 - [ ] カーネル障害の根本修正・再開可否の判断（このPCでの再現試験はしない）
 
 ## 2026-12-03 — P0音響回帰

@@ -1,5 +1,10 @@
 # Build guide
 
+**2026-12-05: 使用・配布停止を継続。以下のビルド・起動手順は保留。**
+現行CIは実機ライブラリのimportを禁止したテストだけを行い、exeを生成・配布しない。
+障害が起きたPCではpytest/app.py/build.py/実機smokeを実行しない。
+[起動分離の実装と検証範囲](STARTUP_ISOLATION_2026-12-05.md) を先に読む。
+
 2026-12-03: P0修正候補は `python -m pytest -q tests/test_audio_quality.py` で
 音響回帰を検証できます。通常の全体テストにも含まれます。
 実機負荷・聴感はCIで代替できません。P0_AUDIO_2026-12-03.md の未完了事項を維持してください。
