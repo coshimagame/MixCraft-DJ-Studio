@@ -6,6 +6,12 @@ import uuid
 from pathlib import Path
 
 
+class DeviceCleanupError(RuntimeError):
+    def __init__(self, resource, error):
+        super().__init__('Device cleanup failed after journal write failure: ' + str(error))
+        self.resource = resource
+
+
 class DeviceJournal:
     def __init__(self, directory):
         self.directory = directory  # callable permits test/profile redirection
@@ -42,6 +48,9 @@ class DeviceJournal:
             self.write(operation, 'complete', token, **details)
         except OSError:
             if cleanup is not None:
-                cleanup(result)
+                try:
+                    cleanup(result)
+                except Exception as error:
+                    raise DeviceCleanupError(result, error) from error
             raise
         return result

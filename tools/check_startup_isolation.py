@@ -29,7 +29,7 @@ class Deny(importlib.abc.MetaPathFinder):
 
 
 sys.meta_path.insert(0, Deny())
-from device_journal import DeviceJournal
+from device_journal import DeviceCleanupError, DeviceJournal
 import i18n
 
 APP = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
@@ -128,6 +128,18 @@ class JournalChecks(unittest.TestCase):
             journal.run('test.open', lambda: 'port', cleanup=closed.append)
         self.assertEqual(closed, ['port'])
 
+    def test_failed_cleanup_preserves_handle_for_fault_latch(self):
+        journal = DeviceJournal('unused')
+        def write(operation, phase, token, **kwargs):
+            if phase == 'complete':
+                raise OSError('disk full')
+        def cleanup(resource):
+            raise OSError('close failed')
+        journal.write = write
+        with self.assertRaises(DeviceCleanupError) as caught:
+            journal.run('test.open', lambda: 'port', cleanup=cleanup)
+        self.assertEqual(caught.exception.resource, 'port')
+
 
 class AudioControlChecks(unittest.TestCase):
     def rig(self):
@@ -135,6 +147,7 @@ class AudioControlChecks(unittest.TestCase):
         win = cls()
         win._closing = win._audio_busy = win._audio_close_failed = False
         win._recording = win._diagnostic_busy = False
+        win._failed_audio_streams = []
         win._apply_status = lambda: None
         win.calls = []
         win._ensure_audio_backend = lambda: win.calls.append('import')

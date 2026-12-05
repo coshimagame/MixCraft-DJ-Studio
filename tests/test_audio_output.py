@@ -196,3 +196,21 @@ def test_start_audio_failure_does_not_open_system_default(_qapp, monkeypatch):
         assert 'cannot open' in win._status_fn(win.lang)
     finally:
         win.close()
+
+
+@pytestmark_qt
+def test_exclusive_failure_requires_manual_shared_attempt(_qapp, monkeypatch):
+    win = appmod.Window()
+    fake = _FakeSD(fail_extras={('wasapi', True)})
+    monkeypatch.setattr(appmod, 'sd', fake)
+    try:
+        win.audio_exclusive = True
+        win.start_audio()
+        assert fake.calls == [(0, ('wasapi', True))]
+        assert win.stream is None
+        win.audio_exclusive = False
+        win.start_audio()
+        assert fake.calls == [(0, ('wasapi', True)), (0, ('wasapi', False))]
+        assert win.stream is not None
+    finally:
+        win.close()

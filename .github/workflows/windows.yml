@@ -12,6 +12,7 @@ jobs:
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
+      MIXABLE_CI_EVIDENCE: artifacts/ui
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,5 +23,10 @@ jobs:
         run: python tools/check_startup_isolation.py
       - name: Test with real hardware imports forbidden
         run: python -m pytest -q
+      - name: Save disconnected GUI screenshots (no executable)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixAble-isolated-ui-evidence
+          path: artifacts/ui/*.png
       # Kernel incident: no ASIO builds, packaged launch, device inventory,
       # executable artifacts or release publication until cleared.

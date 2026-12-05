@@ -74,7 +74,7 @@ from engine import (Engine, Journal, RATE, GRID_CONFIDENT,
 from audio_config import (OutputInventory, diagnose_ladder, plan_auto, rb_name_match,
                           resolve_output)
 from midi_input import MidiController
-from device_journal import DeviceJournal
+from device_journal import DeviceCleanupError, DeviceJournal
 from audio_diagnostics import AudioTelemetry, DeviceCallback, StereoFIFO
 import als_import
 import i18n
@@ -1887,6 +1887,7 @@ class Window(QMainWindow):
         self._closing = False
         self._audio_busy = False
         self._audio_close_failed = False
+        self._failed_audio_streams = []
         self.audio_exclusive = False
         self.stream = None
         # Pass 37: the cue side of the audio state — a second
@@ -1912,10 +1913,8 @@ class Window(QMainWindow):
         self.callback_max_seconds = 0.0
         self.hostapi_name = ''
         self.audio_device_name = ''
-        # Pass 25: audio ladder diagnostics + retry state (see
-        # start_audio / _maybe_retry_audio). _audio_attempted
-        # gates the retry: a window built with audio=False and
-        # never started stays inert under tick().
+        # Last explicit attempt and historical diagnostic fields. Timers never
+        # use these fields to initiate or retry a hardware connection.
         self.audio_diag = None
         self._audio_attempted = False
         self._audio_on_rb = False
@@ -2610,6 +2609,9 @@ class Window(QMainWindow):
             self.device_journal.run('audio.start', stream.start, device=device)
             return stream
         except Exception as error:
+            if isinstance(error, DeviceCleanupError):
+                self._audio_close_failed = True
+                self._failed_audio_streams.append(error.resource)
             if stream is not None:
                 self._release_stream(stream, 'failed_start')
             prefix = 'DDJ-RB ASIO: ' if is_rb_asio else ''
@@ -2624,6 +2626,8 @@ class Window(QMainWindow):
                     getattr(stream, operation), role=role)
             except Exception:
                 self._audio_close_failed = True
+                if stream not in self._failed_audio_streams:
+                    self._failed_audio_streams.append(stream)
 
     def _close_streams(self):
         for attr in ('cue_stream', 'stream'):
@@ -2646,22 +2650,18 @@ class Window(QMainWindow):
             if self.audio_diagnostic_dialog is not None:
                 self.audio_diagnostic_dialog.stop_original()
             self._close_streams()
+            self.audio_device_name = self.hostapi_name = ''
             self._status_fn = lambda lang: i18n.tr('audio_disconnected', lang)
             self._apply_status()
         finally:
             self._audio_busy = False
 
     def _audio_plans(self, selection):
-        """Pass 37: the ordered output topologies start_audio
-        tries. Each plan is a dict(kind, jobs, modes, hostapi,
-        device): jobs are (role, device, channels, callback)
-        tuples that must ALL open for the plan to live; modes
-        are (extra_settings, exclusive) pairs tried in order.
-        'auto' climbs audio_config.plan_auto() — 4ch single
-        stream, paired WASAPI endpoints, RB master-only, then
-        the defaults. An explicit pick keeps the pre-pass-37
-        behaviour exactly: one 2ch plan on that device (WASAPI
-        exclusive, then shared), then the system default."""
+        """Rank available output topologies from a cached device table.
+
+        start_audio uses only the first candidate, with one selected mode.
+        A paired plan must open both endpoints or release the partial pair.
+        """
         def wasapi_modes():
             exclusive = self.audio_exclusive
             return [(sd.WasapiSettings(exclusive=exclusive), exclusive)]
@@ -2684,12 +2684,8 @@ class Window(QMainWindow):
                                   modes=modes,
                                   hostapi=plan['hostapi'],
                                   device=plan['device']))
-            # Pass 25's honesty contract: when RB topologies
-            # were tried and failed, the landing is the SYSTEM
-            # default and the record says 'fallback' — the
-            # WASAPI-default-device plan is the primary choice
-            # only when no RB plan exists at all (the old rung
-            # 3), never a quiet landing pad after an RB failure.
+            # Preserve the historical candidate ordering for diagnostics.
+            # Failure of the first candidate does not open any later one.
             if any(p['kind'] in ('single4', 'paired', 'master_only')
                    for p in plans):
                 plans = [p for p in plans
@@ -2705,8 +2701,7 @@ class Window(QMainWindow):
             modes = wasapi_modes()
         else:
             modes = [(None, False)]
-        # Explicit DDJ-RB ASIO is a request for the hardware, not
-        # the PC speakers. Try the independent cue path before stereo.
+        # Explicit DDJ-RB ASIO chooses its richest advertised topology.
         if device is not None and 'ASIO' in hostapi_name:
             info = self._audio_inventory.query_devices(device)
             if rb_name_match(info['name'], hostapi_name):
@@ -2778,17 +2773,8 @@ class Window(QMainWindow):
             self._audio_signature = tuple(sorted(
                 (d['index'], d['name'], d['hostapi'])
                 for d in landscape['rb_devices']))
-        # Pass 23/24: for a WASAPI device the low-latency path is
-        # EXCLUSIVE mode first, then shared; an ASIO device is
-        # tried directly. Pass 37: 'auto' no longer resolves to
-        # ONE device — it walks plan_auto()'s topologies (4ch
-        # single stream, paired endpoints, RB master-only) ahead
-        # of the defaults, so the DDJ-RB makes the sound whenever
-        # it offers any path, and the headphone cue bus rides the
-        # 4-channel paths. A device that will not open must never
-        # leave the app silent — the last plan is always the
-        # system default, and the status bar says when we landed
-        # there.
+        # One topology and one mode for this manual action. A failure remains
+        # visible instead of silently switching hosts, rates or output devices.
         plans = self.device_journal.run('audio.plan', lambda: self._audio_plans(selection))
         # Keep topology selection, but never cascade through drivers on failure.
         plans = plans[:1]
@@ -2969,6 +2955,8 @@ class Window(QMainWindow):
         original = self.diagnostic_original
         stream = self.stream
         return dict(
+            connected=stream is not None,
+            reconnect_blocked=self._audio_close_failed,
             device=self.audio_device_name, hostapi=self.hostapi_name,
             mode='original' if original is not None else 'dj',
             internal_rate=RATE,
@@ -4383,12 +4371,8 @@ class Window(QMainWindow):
         self.meter.setToolTip(f'Limiter: {self.engine.overloads} / Audio status: {self.audio_status_count}')
         self.cross.setEnabled(self.engine.preview is None)
         self.preview_button.setEnabled(self.engine.preview is None)
-        # Pass 23: DDJ-RB — drain hardware messages into the UI,
-        # retry the connection, refresh the PLAY / monitor LEDs.
+        # Drain an existing MIDI connection and update LEDs; never connect.
         self.midi.poll()
-        # Pass 25: if the sound is not on the DDJ-RB yet, keep
-        # re-trying the ladder (device appeared / MIDI connected).
-        self._maybe_retry_audio(now)
     def showEvent(self, event):
         super().showEvent(event)
         if not self._fit_done:

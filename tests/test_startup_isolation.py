@@ -1,5 +1,7 @@
 """GUI integration for the isolated CI runner, under conftest's hardware guard."""
 from PySide6.QtWidgets import QApplication
+import os
+from pathlib import Path
 import pytest
 import app as appmod
 
@@ -20,6 +22,12 @@ def test_boot_tick_settings_and_close_stay_disconnected(window):
         window.tick()
     window.show_audio_diagnostics()
     window.audio_diagnostic_dialog.refresh()
+    evidence = os.environ.get('MIXABLE_CI_EVIDENCE')
+    if evidence:
+        directory = Path(evidence)
+        directory.mkdir(parents=True, exist_ok=True)
+        assert window.grab().save(str(directory / 'disconnected-window.png'))
+        assert window.audio_diagnostic_dialog.grab().save(str(directory / 'disconnected-settings.png'))
     window.audio_diagnostic_dialog.stop_original()
     window.audio_diagnostic_dialog.close()
     assert appmod.sd is None
@@ -76,3 +84,15 @@ def test_enumeration_failure_never_opens_default_output(window, monkeypatch):
     window.start_audio()
     assert window.stream is None
     assert 'enumeration failed' in window.status.text()
+
+
+def test_uncertain_factory_cleanup_blocks_connection(window, monkeypatch):
+    from device_journal import DeviceCleanupError
+    resource = object()
+    def fail(*args, **kwargs):
+        raise DeviceCleanupError(resource, OSError('close failed'))
+    monkeypatch.setattr(window.device_journal, 'run', fail)
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        window._open_stream(None, None)
+    assert window._audio_close_failed
+    assert window._failed_audio_streams == [resource]

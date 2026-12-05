@@ -47,6 +47,7 @@ import time
 from collections import deque
 
 from engine import RATE
+from device_journal import DeviceCleanupError
 
 SCAN_INTERVAL = 3.0          # seconds between connection retries
 # Pass 28 (user report 2026-11-28: 「タンテの解像度をもっとあげて」):
@@ -255,7 +256,12 @@ class MidiController:
 
     def _call(self, operation, callback, **kwargs):
         if self.journal is not None:
-            return self.journal.run(operation, callback, **kwargs)
+            try:
+                return self.journal.run(operation, callback, **kwargs)
+            except DeviceCleanupError as error:
+                self._faulted = True
+                self._failed_ports.append(error.resource)
+                raise
         return callback()  # injected backends in mapping tests
 
     def connect(self):
@@ -284,9 +290,8 @@ class MidiController:
             raise RuntimeError('MIDI scan requires an explicit connect operation')
         name = _find_ddj(self._call('midi.enumerate_inputs', self.backend.input_names))
         if name is None:
-            if not self._announced:
-                self._announced = True
-                self._announce(False)
+            self._announced = True
+            self._announce(False)
             return
         generation = self._generation
         def receive(message):
@@ -302,6 +307,8 @@ class MidiController:
                 self._out_port = self._call('midi.open_output',
                     lambda: self.backend.open_output(out_name),
                     cleanup=lambda port: port.close(), port=out_name)
+            except DeviceCleanupError:
+                raise
             except Exception:
                 self._out_port = None
         self.connected = True
@@ -316,6 +323,7 @@ class MidiController:
         self.window._apply_status()
 
     def disconnect(self):
+        was_connected = self.connected
         self.connected = False
         self._generation += 1
         for role, port in (('input', self._in_port), ('output', self._out_port)):
@@ -328,6 +336,8 @@ class MidiController:
         self._in_port = self._out_port = None
         self._queue.clear()
         self._led_cache.clear()
+        if was_connected and not self._closed:
+            self._announce(False)
 
     def close(self):
         self._closed = True
