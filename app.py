@@ -44,9 +44,15 @@ def _enable_bundled_asio(roots=None):
             return True
     return False
 
-_enable_bundled_asio()
+# Loading the UI must not initialize PortAudio or enumerate ASIO drivers.
+sd = None
+
+def _import_audio_backend():
+    _enable_bundled_asio()
+    import sounddevice
+    return sounddevice
+
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 from queue import SimpleQueue
 from PySide6.QtCore import (Qt, QTimer, Signal, QObject, QEvent,
@@ -65,9 +71,10 @@ from engine import (Engine, Journal, RATE, GRID_CONFIDENT,
                     mix_timer_stop, mix_timer_update, new_mix_timer,
                     peak_span, scroll_window, seek_fraction,
                     window_columns)
-from audio_config import (diagnose_ladder, plan_auto, rb_name_match,
+from audio_config import (OutputInventory, diagnose_ladder, plan_auto, rb_name_match,
                           resolve_output)
 from midi_input import MidiController
+from device_journal import DeviceJournal
 from audio_diagnostics import AudioTelemetry, DeviceCallback, StereoFIFO
 import als_import
 import i18n
@@ -1826,7 +1833,7 @@ class Deck(QFrame):
         for n,path in enumerate(paths[:2]): self.window.load((self.index+n)%2,path)
 
 class Window(QMainWindow):
-    def __init__(self, audio=True):
+    def __init__(self, audio=False):
         super().__init__()
         # Pass 12: register the bundled dot font before any widget
         # is built, whatever entry point created the window.
@@ -1875,6 +1882,12 @@ class Window(QMainWindow):
         # pairs — the bar outcome of an AUTO SYNC engage is a
         # status transition of its own.
         self._sync_mode_seen = [(None, None), (None, None)]
+        # audio is retained for caller compatibility; even audio=True does not
+        # authorize device initialization during construction.
+        self._closing = False
+        self._audio_busy = False
+        self._audio_close_failed = False
+        self.audio_exclusive = False
         self.stream = None
         # Pass 37: the cue side of the audio state — a second
         # stream (paired endpoints) or the second channel pair
@@ -1974,9 +1987,10 @@ class Window(QMainWindow):
         self.lang = i18n.DEFAULT_LANG
         i18n.set_current(self.lang)
         self._labels = []   # [(apply_fn)] — apply_fn(lang) re-labels one widget
-        self._status_fn = lambda lang: i18n.tr('ready', lang)
+        self._status_fn = lambda lang: i18n.tr('audio_disconnected', lang)
         data = Path(os.getenv('LOCALAPPDATA', str(Path.home()/'.local/share'))) / 'MixCraftDJStudio'
         self.data_dir = data
+        self.device_journal = DeviceJournal(lambda: self.data_dir)
         self.settings = load_app_settings(data)
         # Pass 28: the analysis cache is wired in at last —
         # load_track was built for it, but the app never passed
@@ -2281,11 +2295,6 @@ class Window(QMainWindow):
         self.devices.setMinimumContentsLength(12)
         self.devices.addItem('Automatic / WASAPI優先', 'auto')
         self.devices.addItem('System default / システム既定', None)
-        try:
-            hosts = sd.query_hostapis()
-            for i,d in enumerate(sd.query_devices()):
-                if d['max_output_channels'] >= 2: self.devices.addItem(d['name']+' / '+hosts[d['hostapi']]['name'],i)
-        except Exception: pass
         utility.addWidget(self.devices,1)
         self.apply_button = QPushButton('Apply / 適用')
         self.apply_button.clicked.connect(self.start_audio)
@@ -2407,14 +2416,7 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
-        if audio: self.start_audio()
-        # Pass 23: DDJ-RB MIDI input — auto-connects in the
-        # background (poll() runs off this same tick); every
-        # hardware gesture is performed on the on-screen widgets,
-        # so it takes the identical command path into the engine
-        # and the performance journal. Absent hardware or library
-        # changes nothing for mouse use.
-        self.midi = MidiController(self)
+        self.midi = MidiController(self, journal=self.device_journal)
     # ------------------------------------------------------------------
     # Language registry (pass 10): every static label registers an
     # apply_fn(lang) here once; set_language() replays the registry
@@ -2548,97 +2550,106 @@ class Window(QMainWindow):
                 deck.name.setText(deck_title_text(track.path,
                                                   self.setlist_data))
                 self._render_deck_key(deck, track)
+    def _ensure_audio_backend(self):
+        global sd
+        if sd is None:
+            sd = self.device_journal.run('audio.import', _import_audio_backend)
+
+    def refresh_audio_devices(self):
+        """Explicit scan from settings; construction and diagnostics never scan."""
+        if self._closing or self._audio_busy or self._audio_close_failed:
+            return
+        self._audio_busy = True
+        try:
+            self._ensure_audio_backend()
+            hosts, devices = self.device_journal.run('audio.enumerate',
+                lambda: (sd.query_hostapis(), sd.query_devices()))
+            selected = self.devices.currentData()
+            while self.devices.count() > 2:
+                self.devices.removeItem(2)
+            for index, info in enumerate(devices):
+                if info['max_output_channels'] >= 2:
+                    self.devices.addItem(info['name'] + ' / ' + hosts[info['hostapi']]['name'], index)
+            index = self.devices.findData(selected)
+            self.devices.setCurrentIndex(max(0, index))
+        except Exception as error:
+            self._status_fn = lambda lang, e=str(error): i18n.tr('audio_error', lang).format(error=e)
+            self._apply_status()
+        finally:
+            self._audio_busy = False
+
     def _open_stream(self, device, extra, channels=2, callback=None):
-        # DDJ-RB's native clock is 44.1 kHz. Keep the engine and its
-        # journal/WAV recorder at RATE; convert only at the device boundary.
+        """One format per user attempt. No rate/buffer/selector retry ladder."""
         cb = callback or self.callback
-        kwargs = dict(samplerate=RATE, channels=channels, blocksize=512,
-                      latency='low', dtype='float32', device=device,
-                      callback=cb)
+        options = dict(samplerate=RATE, channels=channels, blocksize=512,
+                       latency='low', dtype='float32', device=device, callback=cb)
         if extra is not None:
-            kwargs['extra_settings'] = extra
+            options['extra_settings'] = extra
         is_rb_asio = False
         if device is not None:
-            try:
-                info = sd.query_devices(device)
-                host = sd.query_hostapis()[info['hostapi']]['name']
-                is_rb_asio = ('ASIO' in host
-                              and rb_name_match(info['name'], host))
-            except Exception:
-                pass
-        if not is_rb_asio:
-            variants = [kwargs]
-        else:
-            variants = []
-            # A host-selected block size avoids imposing an unsupported
-            # ASIO buffer size. Explicit channel selectors preserve the
-            # master (0/1) and phones (2/3) routing.
+            info = self._audio_inventory.query_devices(device)
+            hosts = self._audio_inventory.query_hostapis()
+            host = hosts[info['hostapi']]['name']
+            is_rb_asio = 'ASIO' in host and rb_name_match(info['name'], host)
+        if is_rb_asio:
+            options.update(samplerate=44100, blocksize=0)
+            options['callback'] = _NativeRateCallback(cb, RATE, 44100, channels)
             selectors = getattr(sd, 'AsioSettings', None)
-            settings = []
             if selectors is not None:
-                try:
-                    settings.append(selectors(channel_selectors=list(
-                        range(channels))))
-                except Exception:
-                    pass
-            settings.append(None)
-            for rate in dict.fromkeys((44100, RATE)):
-                for blocksize, latency in ((0, 'low'), (0, 'high'),
-                                           (512, 'low')):
-                    for setting in settings:
-                        options = dict(kwargs, samplerate=rate,
-                                       blocksize=blocksize, latency=latency)
-                        if rate != RATE:
-                            options['callback'] = _NativeRateCallback(
-                                cb, RATE, rate, channels)
-                        if setting is not None:
-                            options['extra_settings'] = setting
-                        else:
-                            options.pop('extra_settings', None)
-                        variants.append(options)
-        errors = []
-        for options in variants:
-            stream = None
+                options['extra_settings'] = selectors(channel_selectors=list(range(channels)))
+        cue_endpoint = getattr(cb, '__name__', '') == 'callback_cue_paired'
+        options['callback'] = DeviceCallback(options['callback'], self,
+            options['samplerate'], cue_endpoint=cue_endpoint)
+        stream = None
+        try:
+            stream = self.device_journal.run('audio.open', lambda: sd.OutputStream(**options),
+                cleanup=lambda value: value.close(), device=device, channels=channels,
+                rate=options['samplerate'], blocksize=options['blocksize'])
+            stream._mixable_src_delay_seconds = getattr(
+                options['callback'].callback, 'delay_seconds', 0.0)
+            self.device_journal.run('audio.start', stream.start, device=device)
+            return stream
+        except Exception as error:
+            if stream is not None:
+                self._release_stream(stream, 'failed_start')
+            prefix = 'DDJ-RB ASIO: ' if is_rb_asio else ''
+            raise RuntimeError(prefix + str(error)) from error
+
+    def _release_stream(self, stream, role):
+        # A failed stop must not skip close. Any uncertain teardown prohibits
+        # subsequent opens in this process, including manual reconnect.
+        for operation in ('stop', 'close'):
             try:
-                if not hasattr(self, 'audio_telemetry'):
-                    self.audio_telemetry = AudioTelemetry()
-                options = dict(options)
-                cue_endpoint = getattr(cb, '__name__', '') == 'callback_cue_paired'
-                options['callback'] = DeviceCallback(options['callback'], self,
-                    options['samplerate'], cue_endpoint=cue_endpoint)
-                stream = sd.OutputStream(**options)
-                stream._mixable_src_delay_seconds = getattr(
-                    options['callback'].callback, 'delay_seconds', 0.0)
-                stream.start()
-                return stream
-            except Exception as error:
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                if not is_rb_asio:
-                    raise
-                errors.append(f"{options['samplerate']}Hz/"
-                              f"block={options['blocksize']}/"
-                              f"{options['latency']}/"
-                              f"selectors={'extra_settings' in options}: "
-                              f"{error}")
-        raise RuntimeError('DDJ-RB ASIO: ' + ' | '.join(errors))
+                self.device_journal.run('audio.' + operation,
+                    getattr(stream, operation), role=role)
+            except Exception:
+                self._audio_close_failed = True
 
     def _close_streams(self):
-        """Stop and close every open stream (master + cue)."""
         for attr in ('cue_stream', 'stream'):
             stream = getattr(self, attr, None)
             if stream is not None:
-                try:
-                    stream.stop(); stream.close()
-                except Exception:
-                    pass
                 setattr(self, attr, None)
+                self._release_stream(stream, attr)
         self._cue_live = False
+        self.audio_mode = None
         with self._cue_lock:
             self._cue_fifo.clear()
+
+    def disconnect_audio(self):
+        if self._audio_busy:
+            return
+        self._audio_busy = True
+        try:
+            if self._recording:
+                self._stop_recording(show_dialog=False)
+            if self.audio_diagnostic_dialog is not None:
+                self.audio_diagnostic_dialog.stop_original()
+            self._close_streams()
+            self._status_fn = lambda lang: i18n.tr('audio_disconnected', lang)
+            self._apply_status()
+        finally:
+            self._audio_busy = False
 
     def _audio_plans(self, selection):
         """Pass 37: the ordered output topologies start_audio
@@ -2652,11 +2663,11 @@ class Window(QMainWindow):
         behaviour exactly: one 2ch plan on that device (WASAPI
         exclusive, then shared), then the system default."""
         def wasapi_modes():
-            return [(sd.WasapiSettings(exclusive=True), True),
-                    (sd.WasapiSettings(exclusive=False), False)]
+            exclusive = self.audio_exclusive
+            return [(sd.WasapiSettings(exclusive=exclusive), exclusive)]
         if selection == 'auto':
             plans = []
-            for plan in plan_auto(sd):
+            for plan in plan_auto(self._audio_inventory):
                 callback = self.callback
                 if plan['kind'] == 'single4':
                     callback = self.callback_cue4
@@ -2685,7 +2696,7 @@ class Window(QMainWindow):
                          if p['kind'] != 'default'
                          or p['device'] is None]
             return plans
-        device, hostapi_name = resolve_output(selection, sd)
+        device, hostapi_name = resolve_output(selection, self._audio_inventory)
         if device is None:
             extra = sd.WasapiSettings(exclusive=False) \
                 if 'WASAPI' in hostapi_name else None
@@ -2697,7 +2708,7 @@ class Window(QMainWindow):
         # Explicit DDJ-RB ASIO is a request for the hardware, not
         # the PC speakers. Try the independent cue path before stereo.
         if device is not None and 'ASIO' in hostapi_name:
-            info = sd.query_devices(device)
+            info = self._audio_inventory.query_devices(device)
             if rb_name_match(info['name'], hostapi_name):
                 rb_plans = []
                 if info['max_output_channels'] >= 4:
@@ -2718,9 +2729,33 @@ class Window(QMainWindow):
                      modes=[(None, False)], hostapi='', device=None)]
 
     def start_audio(self):
+        """Explicit UI/automation action, serialized; never called by a timer."""
+        if self._closing or self._audio_busy:
+            return
+        if self._audio_close_failed:
+            self._status_fn = lambda lang: i18n.tr('audio_close_failed', lang)
+            self._apply_status()
+            return
+        if self._recording or self._diagnostic_busy:
+            self._status_fn = lambda lang: i18n.tr('audio_stop_first', lang)
+            self._apply_status()
+            return
+        self._audio_busy = True
+        try:
+            self._ensure_audio_backend()
+            self._start_audio_once()
+        except Exception as error:
+            self._status_fn = lambda lang, e=str(error): i18n.tr('audio_error', lang).format(error=e)
+            self._apply_status()
+        finally:
+            self._audio_busy = False
+
+    def _start_audio_once(self):
         self._audio_attempted = True
         self._audio_last_attempt = time.monotonic()
         self._close_streams()
+        if self._audio_close_failed:
+            raise RuntimeError(i18n.tr('audio_close_failed', self.lang))
         self.audio_telemetry = AudioTelemetry()
         self.audio_cue_telemetry = AudioTelemetry()
         self.diagnostic_original = None
@@ -2731,10 +2766,9 @@ class Window(QMainWindow):
         # audio-diagnostics.json beside the settings and on the
         # device picker's tooltip. His 2026-11-28 fall to the PC's
         # own speakers must never be a silent mystery again.
-        try:
-            landscape = diagnose_ladder(sd)
-        except Exception:
-            landscape = None
+        self._audio_inventory = self.device_journal.run('audio.inventory',
+            lambda: OutputInventory.capture(sd, include_default=selection is None))
+        landscape = diagnose_ladder(self._audio_inventory)
         rb_indices = set()
         device_names = {}
         if landscape:
@@ -2755,19 +2789,15 @@ class Window(QMainWindow):
         # leave the app silent — the last plan is always the
         # system default, and the status bar says when we landed
         # there.
-        try:
-            plans = self._audio_plans(selection)
-        except Exception:
-            plans = [dict(kind='default',
-                          jobs=[('master', None, 2, self.callback)],
-                          modes=[(None, False)], hostapi='',
-                          device=None)]
+        plans = self.device_journal.run('audio.plan', lambda: self._audio_plans(selection))
+        # Keep topology selection, but never cascade through drivers on failure.
+        plans = plans[:1]
         first_error = None
         opened = None
         attempt_records = []
         targeted_name = None
         for plan in plans:
-            for extra, exclusive in plan['modes']:
+            for extra, exclusive in plan['modes'][:1]:
                 streams = {}
                 plan_ok = True
                 for role, device, channels, callback in plan['jobs']:
@@ -2803,11 +2833,8 @@ class Window(QMainWindow):
                 if plan_ok:
                     opened = (plan, streams, exclusive)
                     break
-                for stream in streams.values():
-                    try:
-                        stream.stop(); stream.close()
-                    except Exception:
-                        pass
+                for role, stream in streams.items():
+                    self._release_stream(stream, role)
             if opened is not None:
                 break
         diag = dict(at=time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -2970,20 +2997,7 @@ class Window(QMainWindow):
                       if original is not None else None))
 
     def export_diagnostics(self):
-        """Pass 36 (promised 2026-11-28 after the ASIO diagnosis
-        stalled for hours on fetching a file out of AppData by
-        hand): one click refreshes the ladder record — a fresh
-        open attempt at the current selection is what writes
-        audio-diagnostics.json (start_audio, the Apply path) —
-        then copies the file to the Desktop under a findable
-        name and says, in plain words, where it went and what
-        the record says is happening. No gating on a healthy
-        stream: the failed and fallback states are exactly when
-        this is needed."""
-        try:
-            self.start_audio()
-        except Exception:
-            pass
+        """Copy the last saved report. Export must never initialize a device."""
         dest = copy_audio_diagnostics(self.data_dir, desktop_dir())
         if dest is None:
             QMessageBox.information(
@@ -3070,43 +3084,9 @@ class Window(QMainWindow):
         except Exception:
             return ()
     def _maybe_retry_audio(self, now):
-        """Pass 25: audio re-selection with MIDI's retry
-        discipline. Only in 'auto' mode (an explicit pick is
-        always respected), only after audio was started once,
-        and only while the sound is NOT on the DDJ-RB: a dead
-        stream retries every few seconds; a stream parked on a
-        fallback retries when the RB picture changes (a device
-        appeared, a busy driver freed — retried at least once a
-        minute while an RB is visible) or the moment the
-        DDJ-RB's MIDI connects, since MIDI presence proves the
-        hardware is attached and awake."""
-        if getattr(self, '_diagnostic_busy', False):
-            return
-        midi_now = bool(getattr(self.midi, 'connected', False)) \
-            if getattr(self, 'midi', None) is not None else False
-        midi_just_connected = midi_now and not self._midi_was_connected
-        self._midi_was_connected = midi_now
-        if not getattr(self, '_audio_attempted', False):
-            return
-        if self.devices.currentData() != 'auto':
-            return
-        if self._audio_on_rb:
-            return
-        if self.stream is None:
-            if now >= self._audio_retry_due:
-                self._audio_retry_due = now + 6.0
-                self.start_audio()
-            return
-        if midi_just_connected:
-            self.start_audio()
-            return
-        if now >= self._audio_retry_due:
-            self._audio_retry_due = now + 6.0
-            signature = self._audio_rb_signature()
-            stale = now - self._audio_last_attempt >= 60.0
-            if signature != self._audio_signature \
-                    or (signature and stale):
-                self.start_audio()
+        """Compatibility no-op: reconnect requires an explicit user action."""
+        return
+
     def callback_cue4(self, outdata, frames, time_info, status):
         """Pass 37: one 4-channel stream — the master mix on
         channels 1/2, the headphone cue bus on 3/4."""
@@ -4440,6 +4420,7 @@ class Window(QMainWindow):
         if (x, y) != (frame.x(), frame.y()):
             self.move(x, y)
     def closeEvent(self,event):
+        self._closing = True
         self.timer.stop()
         if self.audio_diagnostic_dialog is not None:
             self.audio_diagnostic_dialog.close()
@@ -4566,7 +4547,7 @@ if __name__ == '__main__':
         app.setFont(app_font)
     app.setStyleSheet(STYLE)
     smoke_mode = len(sys.argv)>2 and sys.argv[1] in ('--smoke-test','--audio-smoke-test')
-    window = Window(audio=not smoke_mode)
+    window = Window()
     window.show()
     if smoke_mode:
         from smoke import schedule

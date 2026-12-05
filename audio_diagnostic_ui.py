@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QComboBox, QPushButton, QSlider, QPlainTextEdit, QFileDialog)
+    QComboBox, QPushButton, QSlider, QPlainTextEdit, QFileDialog, QCheckBox)
 from audio_diagnostics import prepare_original
 
 
@@ -16,6 +16,29 @@ class AudioDiagnosticDialog(QDialog):
         self.resize(730, 600)
         self.setWindowTitle(self.trtext('Audio settings / diagnostics', '音声設定・診断'))
         layout = QVBoxLayout(self)
+        connection = QHBoxLayout()
+        for english, japanese, callback in (
+            ('Scan outputs', '出力を検索', owner.refresh_audio_devices),
+            ('Connect audio', '音声を接続', owner.start_audio),
+            ('Disconnect audio', '音声を切断', owner.disconnect_audio),
+            ('Connect MIDI', 'MIDIを接続', owner.midi.connect),
+            ('Disconnect MIDI', 'MIDIを切断', owner.midi.disconnect),
+        ):
+            button = QPushButton(self.trtext(english, japanese))
+            button.clicked.connect(callback)
+            connection.addWidget(button)
+        layout.addLayout(connection)
+        connection_note = QLabel(self.trtext(
+            'Outputs appear in the main device selector after Scan outputs. '
+            'Connection is manual; a failed attempt does not retry.',
+            '検索した出力はメイン画面のデバイス選択欄に表示されます。'
+            '接続は手動です。失敗後の自動再試行は行いません。'))
+        connection_note.setWordWrap(True)
+        layout.addWidget(connection_note)
+        self.exclusive = QCheckBox(self.trtext('WASAPI exclusive (next connection)', 'WASAPI排他（次回の接続から）'))
+        self.exclusive.setChecked(owner.audio_exclusive)
+        self.exclusive.toggled.connect(lambda value: setattr(owner, 'audio_exclusive', value))
+        layout.addWidget(self.exclusive)
         info = QLabel(self.trtext(
             'Original audition decodes the selected deck file again and converts once to the device rate. '
             'DJ playback pauses. EQ, filter, gain, crossfader, sync, tempo, key lock and auto mix are bypassed. '
@@ -80,11 +103,9 @@ class AudioDiagnosticDialog(QDialog):
         if track is None:
             self.message.setText(self.trtext('Load a track on the selected deck first.', '選択したデッキに曲を読み込んでください。'))
             return
-        if self.owner.stream is None:
-            self.owner.start_audio()
         stream = self.owner.stream
         if stream is None or not stream.active:
-            self.message.setText(self.trtext('No active audio output.', '音声出力が開始できていません。'))
+            self.message.setText(self.trtext('Connect audio explicitly before auditioning.', '先に「音声を接続」を操作してください。'))
             return
         if self.bus.currentIndex() == 1 and stream.channels < 4:
             self.message.setText(self.trtext('CUE diagnosis requires a single 4-channel stream.', 'CUE原音試聴にはDDJ-RB ASIOなどの4ch出力が必要です。'))

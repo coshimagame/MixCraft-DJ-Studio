@@ -203,18 +203,19 @@ def test_start_audio_records_why_the_rb_rung_failed(window, tmp_path,
     _use_auto(window, monkeypatch, fake, tmp_path)
     window.start_audio()
     diag = window.audio_diag
-    assert diag['outcome'] == 'system_default_fallback'
+    assert diag['outcome'] == 'silent'
+    assert fake.calls == [1]
     attempt = [a for a in diag['attempts'] if a['device'] == 1][0]
     assert attempt['ok'] is False
     assert 'device busy' in attempt['error']
     # The record is written beside the settings for him to send.
     written = json.loads((tmp_path / appmod.AUDIO_DIAG_FILENAME)
                          .read_text(encoding='utf-8'))
-    assert written['outcome'] == 'system_default_fallback'
+    assert written['outcome'] == 'silent'
     assert written['rb_devices'][0]['name'] == 'DDJ RB'
     # Status bar: fallback + the busy possibility, in plain words.
     status = window._status_fn(window.lang)
-    assert '使用中の可能性' in status
+    assert 'device busy' in status
     # Picker tooltip carries the failure and its error text.
     assert 'device busy' in window.devices.toolTip()
     assert window._audio_on_rb is False
@@ -239,7 +240,7 @@ def test_start_audio_without_rb_has_no_busy_hint(window, tmp_path,
     assert '使用中の可能性' not in window._status_fn(window.lang)
 
 
-def test_audio_retry_picks_up_a_late_rb(window, tmp_path, monkeypatch):
+def test_late_rb_requires_manual_reconnect(window, tmp_path, monkeypatch):
     fake = _rig_speakers_only()
     _use_auto(window, monkeypatch, fake, tmp_path)
     window.start_audio()
@@ -251,11 +252,14 @@ def test_audio_retry_picks_up_a_late_rb(window, tmp_path, monkeypatch):
     monkeypatch.setattr(appmod, 'sd', fake2)
     window._audio_retry_due = 0.0
     window._maybe_retry_audio(time.monotonic())
+    assert fake2.calls == []
+    assert window._audio_on_rb is False
+    window.start_audio()
     assert fake2.calls == [1]
     assert window._audio_on_rb is True
 
 
-def test_audio_retry_fires_when_midi_connects(window, tmp_path,
+def test_midi_connection_does_not_retry_audio(window, tmp_path,
                                               monkeypatch):
     fake = _rig_asio_rb(fail={1})
     _use_auto(window, monkeypatch, fake, tmp_path)
@@ -270,7 +274,9 @@ def test_audio_retry_fires_when_midi_connects(window, tmp_path,
         window._maybe_retry_audio(time.monotonic())
     finally:
         window.midi.connected = False
-    assert len(fake.calls) > calls_before
+    assert len(fake.calls) == calls_before
+    assert window._audio_on_rb is False
+    window.start_audio()
     assert window._audio_on_rb is True
 
 

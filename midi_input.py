@@ -17,8 +17,8 @@ exe had no MIDI layer at all). This module is that layer:
   path into the engine and lands in the performance journal
   exactly like an on-screen one. Nothing bypasses the journal —
   that capture is the product's core promise.
-- Connection: auto-connect to the ports whose name contains
-  'DDJ-RB', retried quietly every few seconds from Window.tick;
+- Connection: explicitly connect to ports whose name contains
+  'DDJ-RB'; Window.tick never initializes or retries the backend.
   the matching OUT port carries the PLAY / monitor LEDs. Any MIDI
   failure (no library, no device, busy port) leaves the app fully
   usable with the mouse — MIDI is an input, never a dependency.
@@ -170,16 +170,9 @@ class MidoBackend:
     never as exceptions into the app."""
 
     def __init__(self):
-        self._mido = None
-        try:
-            import mido
-            try:
-                mido.set_backend('mido.backends.rtmidi')
-            except Exception:
-                pass  # mido's default backend still applies
-            self._mido = mido
-        except Exception:
-            self._mido = None
+        import mido
+        mido.set_backend('mido.backends.rtmidi')
+        self._mido = mido
 
     @property
     def available(self):
@@ -188,18 +181,12 @@ class MidoBackend:
     def input_names(self):
         if self._mido is None:
             return []
-        try:
-            return list(self._mido.get_input_names())
-        except Exception:
-            return []
+        return list(self._mido.get_input_names())
 
     def output_names(self):
         if self._mido is None:
             return []
-        try:
-            return list(self._mido.get_output_names())
-        except Exception:
-            return []
+        return list(self._mido.get_output_names())
 
     def open_input(self, name, callback):
         def _cb(msg):
@@ -229,10 +216,16 @@ class MidiController:
     every entry point is failure-swallowing — a MIDI problem must
     never take the performance down."""
 
-    def __init__(self, window, backend=None):
+    def __init__(self, window, backend=None, journal=None):
         self.window = window
-        self.backend = backend if backend is not None else MidoBackend()
-        self.available = bool(getattr(self.backend, 'available', True))
+        self.backend = backend
+        self.journal = journal
+        self.available = None if backend is None else bool(getattr(backend, 'available', True))
+        self._connecting = False
+        self._closed = False
+        self._faulted = False
+        self._generation = 0
+        self._failed_ports = []
         self.connected = False
         self._in_port = None
         self._out_port = None
@@ -249,17 +242,10 @@ class MidiController:
 
     # -- connection -------------------------------------------------
     def poll(self, now=None):
-        """Called from Window.tick: retry the connection on the
-        scan interval, drain queued messages into the UI, and
-        refresh the LEDs from the engine's current state."""
-        if now is None:
-            now = time.monotonic()
+        """Service an existing connection only. No import, scan or retry."""
+        if self._closed or not self.connected:
+            return
         try:
-            if not self.connected and (
-                    self._last_scan is None
-                    or now - self._last_scan >= SCAN_INTERVAL):
-                self._last_scan = now
-                self._scan()
             while self._queue:
                 self.dispatch(self._queue.popleft())
             if self.connected:
@@ -267,23 +253,55 @@ class MidiController:
         except Exception:
             pass  # MIDI must never break the tick / the show
 
+    def _call(self, operation, callback, **kwargs):
+        if self.journal is not None:
+            return self.journal.run(operation, callback, **kwargs)
+        return callback()  # injected backends in mapping tests
+
+    def connect(self):
+        """One explicit connection attempt; a timer never calls this method."""
+        if (self._closed or self._faulted or self._connecting or self.connected
+                or getattr(self.window, '_closing', False)):
+            return
+        self._connecting = True
+        self._generation += 1
+        try:
+            if self.backend is None:
+                self.backend = self._call('midi.import', MidoBackend)
+            self.available = bool(getattr(self.backend, 'available', True))
+            if not self.available:
+                raise RuntimeError('MIDI backend unavailable')
+            self._scan()
+        except Exception as error:
+            self.disconnect()
+            self.window._status_fn = lambda lang, e=str(error): 'MIDI: ' + e
+            self.window._apply_status()
+        finally:
+            self._connecting = False
+
     def _scan(self):
-        name = _find_ddj(self.backend.input_names())
+        if not self._connecting:
+            raise RuntimeError('MIDI scan requires an explicit connect operation')
+        name = _find_ddj(self._call('midi.enumerate_inputs', self.backend.input_names))
         if name is None:
             if not self._announced:
                 self._announced = True
                 self._announce(False)
             return
-        try:
-            self._in_port = self.backend.open_input(
-                name, self._queue.append)
-        except Exception:
-            return  # busy (rekordbox?) or gone — retry next scan
-        out_name = _find_ddj(self.backend.output_names())
+        generation = self._generation
+        def receive(message):
+            if not self._closed and generation == self._generation:
+                self._queue.append(message)
+        self._in_port = self._call('midi.open_input',
+            lambda: self.backend.open_input(name, receive),
+            cleanup=lambda port: port.close(), port=name)
+        out_name = _find_ddj(self._call('midi.enumerate_outputs', self.backend.output_names))
         self._out_port = None
         if out_name is not None:
             try:
-                self._out_port = self.backend.open_output(out_name)
+                self._out_port = self._call('midi.open_output',
+                    lambda: self.backend.open_output(out_name),
+                    cleanup=lambda port: port.close(), port=out_name)
             except Exception:
                 self._out_port = None
         self.connected = True
@@ -297,15 +315,23 @@ class MidiController:
         self.window._status_fn = lambda lang, k=key: i18n.tr(k, lang)
         self.window._apply_status()
 
-    def close(self):
-        for port in (self._in_port, self._out_port):
+    def disconnect(self):
+        self.connected = False
+        self._generation += 1
+        for role, port in (('input', self._in_port), ('output', self._out_port)):
             try:
                 if port is not None:
-                    port.close()
+                    self._call('midi.close_' + role, port.close)
             except Exception:
-                pass
+                self._faulted = True  # uncertain close: no further open in this session
+                self._failed_ports.append(port)
         self._in_port = self._out_port = None
-        self.connected = False
+        self._queue.clear()
+        self._led_cache.clear()
+
+    def close(self):
+        self._closed = True
+        self.disconnect()
 
     # -- LEDs ---------------------------------------------------------
     def _sync_leds(self):

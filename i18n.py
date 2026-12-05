@@ -255,7 +255,10 @@ STRINGS = {
     "midi_connected": {"en": "DDJ-RB connected", "jp": "DDJ-RB 接続済み"},
     "midi_disconnected": {"en": "DDJ-RB not connected", "jp": "DDJ-RB 未接続"},
     "device_default": {"en": "SYSTEM DEFAULT", "jp": "システム既定"},
-    "apply": {"en": "APPLY", "jp": "適用"},
+    "apply": {"en": "CONNECT AUDIO", "jp": "音声を接続"},
+    "audio_disconnected": {"en": "Audio / MIDI disconnected — connect explicitly in settings", "jp": "音声・MIDIは未接続です。設定から手動で接続してください"},
+    "audio_close_failed": {"en": "Device teardown failed. Further connections are blocked in this session.", "jp": "機器の終了処理に失敗しました。このセッションでは再接続を停止します。"},
+    "audio_stop_first": {"en": "Stop recording / original audition before changing the output.", "jp": "出力を変更する前に録音・原音試聴を停止してください。"},
     # --- set list / mix timer ---------------------------------------
     "setlist_caption": {"en": "SET LIST", "jp": "セットリスト"},
     # Pass 16: the mix timer's 'remaining' / 'over' captions left

@@ -169,15 +169,14 @@ def _qapp():
 
 
 @pytestmark_qt
-def test_start_audio_tries_exclusive_then_shared(_qapp, monkeypatch):
+def test_start_audio_uses_one_shared_attempt(_qapp, monkeypatch):
     win = appmod.Window(audio=False)
     fake = _FakeSD(fail_extras={('wasapi', True)})
     monkeypatch.setattr(appmod, 'sd', fake)
     win.devices.setCurrentIndex(0)   # 'auto'
     win.start_audio()
     try:
-        assert fake.calls[0][1] == ('wasapi', True)    # exclusive first
-        assert fake.calls[1][1] == ('wasapi', False)   # shared second
+        assert fake.calls == [(0, ('wasapi', False))]
         assert win.stream is not None
         assert 'DDJ-RB' in win._status_fn(win.lang)
     finally:
@@ -185,15 +184,15 @@ def test_start_audio_tries_exclusive_then_shared(_qapp, monkeypatch):
 
 
 @pytestmark_qt
-def test_start_audio_falls_back_to_system_default(_qapp, monkeypatch):
+def test_start_audio_failure_does_not_open_system_default(_qapp, monkeypatch):
     win = appmod.Window(audio=False)
     fake = _FakeSD(fail_extras={('wasapi', True), ('wasapi', False)})
     monkeypatch.setattr(appmod, 'sd', fake)
     win.devices.setCurrentIndex(0)
     win.start_audio()
     try:
-        assert fake.calls[-1] == (None, None)          # default last
-        assert win.stream is not None                  # never silent
-        assert 'DDJ-RB' in win._status_fn(win.lang)    # fallback names it
+        assert fake.calls == [(0, ('wasapi', False))]
+        assert win.stream is None
+        assert 'cannot open' in win._status_fn(win.lang)
     finally:
         win.close()
