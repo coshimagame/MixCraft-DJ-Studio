@@ -4,6 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer
 from engine import RATE, load_track
 from make_demo import create
+from startup_guard import snapshot as device_access_snapshot
 
 def _audio_inventory():
     """Pass 23 evidence: which host APIs the (possibly packaged)
@@ -56,8 +57,13 @@ def schedule(app,window,directory,hardware):
         window.grab().save(str(directory/'screenshot.png'))
         window.journal.drain(window.engine)
         window.journal.export(directory/'events.json')
-        (directory/'smoke.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         success=all(p>0 for p in result['positions']) and result['peak']>0 and (not hardware or result['stream_active'])
         window.close()
+        # Check again after close: a teardown-time import must also fail CI.
+        result['device_access'] = device_access_snapshot()
+        if not hardware:
+            access = result['device_access']
+            success = success and access['active'] and not access['blocked_attempts'] and not access['loaded_modules']
+        (directory/'smoke.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         app.exit(0 if success else 1)
     QTimer.singleShot(4000 if hardware else 300,finish)

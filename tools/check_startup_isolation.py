@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -31,6 +32,8 @@ class Deny(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, Deny())
 from device_journal import DeviceCleanupError, DeviceJournal
 import i18n
+import build as build_config
+import startup_guard
 
 APP = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
 WINDOW = next(node for node in APP.body if isinstance(node, ast.ClassDef) and node.name == 'Window')
@@ -255,6 +258,57 @@ class MidiChecks(unittest.TestCase):
         controller.disconnect()
         controller.connect()
         self.assertEqual(backend.opens, 1)
+
+
+class PackagingChecks(unittest.TestCase):
+    def test_build_module_does_not_import_midi(self):
+        self.assertNotIn('mido', sys.modules)
+        self.assertNotIn('rtmidi', sys.modules)
+        command = build_config.build_command()
+        self.assertIn('--runtime-hook', command)
+        self.assertIn(str(ROOT / 'startup_guard.py'), command)
+        self.assertIn('MixAble-IsolationCheck', command)
+
+    def test_distribution_build_is_disabled(self):
+        with patch.object(build_config.subprocess, 'run') as spawn:
+            with self.assertRaises(SystemExit):
+                build_config.main([])
+            spawn.assert_not_called()
+
+    def test_dependency_check_reads_files_only(self):
+        with scratch() as directory:
+            root = Path(directory)
+            paths = {'mido': 'mido/backends/rtmidi.py',
+                     'python-rtmidi': 'rtmidi/_rtmidi' + build_config.EXTENSION_SUFFIXES[0]}
+            for name in paths.values():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'not executable: metadata test')
+            def distribution(package):
+                return SimpleNamespace(files=[paths[package]], locate_file=lambda entry: root / entry)
+            build_config.verify_midi_files(distribution)
+            (root / paths['python-rtmidi']).unlink()
+            with self.assertRaises(RuntimeError):
+                build_config.verify_midi_files(distribution)
+
+    def test_runtime_guard_blocks_before_any_backend_can_load(self):
+        guard = startup_guard.install()
+        try:
+            self.assertIs(startup_guard.install(), guard)
+            with self.assertRaises(startup_guard.DeviceAccessForbidden):
+                __import__('sounddevice')
+            report = startup_guard.snapshot()
+            self.assertTrue(report['active'])
+            self.assertEqual(report['blocked_attempts'], ['sounddevice'])
+            self.assertEqual(report['loaded_modules'], [])
+        finally:
+            sys.meta_path.remove(guard)
+            del sys._mixable_device_guard
+
+    def test_runtime_guard_rejects_an_already_loaded_backend(self):
+        with patch.dict(sys.modules, {'rtmidi': SimpleNamespace()}):
+            with self.assertRaises(startup_guard.DeviceAccessForbidden):
+                startup_guard.install()
 
 
 if __name__ == '__main__':
