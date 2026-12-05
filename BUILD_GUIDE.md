@@ -1,9 +1,23 @@
 # Build guide
 
-**2026-12-05: 使用・配布停止を継続。以下のビルド・起動手順は保留。**
-現行CIは実機ライブラリのimportを禁止したテストだけを行い、exeを生成・配布しない。
+**2026-12-06: 使用・配布停止を継続。以下の旧ビルド・起動手順は保留。**
+現行CIは実機ライブラリのimportを禁止したテストに加え、CI内だけで検証用exeを生成する。
+起動前ガードを有効にして確認し、exeは成果物として公開しない。
 障害が起きたPCではpytest/app.py/build.py/実機smokeを実行しない。
 [起動分離の実装と検証範囲](STARTUP_ISOLATION_2026-12-05.md) を先に読む。
+
+隔離されたWindows CIでの検証は `.github/workflows/windows.yml` に定義する。
+`build.py --verify-isolation` はMIDI依存をインストール記録とファイルで確認し、
+`startup_guard.py` を最初のruntime hookとして含む検証用パッケージを作る。
+通常の `build.py` は配布停止の説明を出して終了する。
+ガードは `--smoke-test` または `MIXABLE_DENY_DEVICE_ACCESS=1` で有効になる。
+ASIO SDK/DLL込みの配布検証と手動接続は未実施。PyInstallerの解析自体はライブラリを
+読み込む場合があるため、このPC上ではビルド・exeの検証を実行しない。
+
+`7de2b43` のCIで検証用exeの起動・終了と機器import未発生を確認した。
+実測結果・残るビルド警告は [TEST_CHECKLIST.md](TEST_CHECKLIST.md) の12/06欄。
+
+## 12/03以前の手順（履歴・現在は実行しない）
 
 2026-12-03: P0修正候補は `python -m pytest -q tests/test_audio_quality.py` で
 音響回帰を検証できます。通常の全体テストにも含まれます。
@@ -24,7 +38,7 @@ Copy-Item demo,README.md,LICENSES.md,BUILD_GUIDE.md,ABLETON_COMPATIBILITY.md,ass
 
 dist/MixAbleフォルダー全体を配布する。exe単体では動かない。
 build.pyはPATHをPythonとWindows標準ディレクトリに限定し、別アプリの同名DLL混入を防ぐ。
-ビルド前にmido/RtMidiを実際にimportし、欠けていれば失敗させる。
+当時はビルド前にmido/RtMidiをimportしていた。12/06にファイル確認へ置き換えた。
 PyInstaller単体ではhidden importが無くても成功扱いになることがあるため、
 `build.py`経由で作成する。スモーク結果の`midi_available`も確認する。
 `MixAble.exe --smoke-test smoke` でデバイス不要の起動・ミックス検証。

@@ -1,5 +1,31 @@
 # Test checklist
 
+## 2026-12-06 — 検証用exeの起動から終了までをCIで確認
+
+**使用・配布停止を継続。実機再生・ASIO・カーネル障害の解消確認ではない。**
+
+- [x] 標準ライブラリだけの隔離検証19件成功（このPCとGitHub Windows）
+- [x] GitHub Windows: 562 passed / 1 skipped / Qt非推奨警告3件
+- [x] ビルド前のMIDI依存確認はimportせず、インストール記録とファイルを検査
+- [x] CI内で検証用exeを生成し、起動前ガード付きで起動・描画・終了（終了コード0）
+- [x] 終了後のJSON: ガード有効、機器モジュールのimport試行0、ロード済み0
+- [x] `stream_active=false`、デバイス一覧を初期化せず、音声コールバック0
+- [x] 合成2曲の内部描画102,912 frames、両デッキ位置が進行、peak 0.05556
+- [x] 成果物はJSON1個・PNG1枚のみ。exeをアップロードせず、このPCへも取得していない
+- [ ] ASIO SDK/DLL込みの実際の配布構成、手動接続、実聴、長時間演奏
+- [ ] カーネル障害の根本原因、音質P0、物理MASTER/CUEの再確認
+
+確認コミット: `7de2b436ca5699e5020cf1c97867e25a23df2008`。
+[Windows CI結果](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47581023468)。
+[検証記録・画面画像](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47581023468/artifacts/15958353012)
+のZIP SHA-256: `4f3706f5759602e9e80c25ef688e39c76523c8eb806e2a054bbe502bb90a524e`。
+JSONの確認値とPNGをローカルで読み取った。画像はCIの800×800表示範囲であり、全画面のレイアウト確認ではない。
+音声コールバック0のため、underflow/statusの0を再生品質の証拠として扱わない。
+
+ビルドには `pycparser.lextab` / `pycparser.yacctab` / `scipy.special._cdflib` の
+hidden import警告が残る。検証用exeの今回の経路は通るが、配布依存全体の合格とはしない。
+skip 1件は既存の個人ファイル依存テスト。実機用データや音声は成果物に含めていない。
+
 ## 2026-12-05 — 起動分離を機器なしで検証
 
 **使用・配布停止を継続。以下はカーネル障害の解消や実機安全性の確認ではない。**

@@ -2,6 +2,11 @@
 
 **12/04の最優先は [起動時カーネル障害・使用停止](KERNEL_INCIDENT_2026-12-04.md)。実機テストを再開しないこと。**
 12/05の最新変更: [起動・機器接続の分離と次の検証条件](STARTUP_ISOLATION_2026-12-05.md)。
+12/06: 同資料へ検証用パッケージの起動前ガードとビルド前確認の変更を追記。
+現在の引き継ぎ先は `codex/p0-audio-noise-20261202` / [Draft PR #13](https://github.com/coshimagame/MixCraft-DJ-Studio/pull/13)。
+確認コミット `7de2b43`: 隔離検証19件、Windows 562 passed / 1 skipped、CI内の検証用exeも成功。
+起動から終了まで機器import試行0・ロード済み0を記録。音声接続・実聴は行っていない。
+実測値、成果物、ビルド警告は [TEST_CHECKLIST.md](TEST_CHECKLIST.md) の12/06欄。
 使用・配布停止を継続。新しいexeは提供していない。
 12/04追記: 保存済みダンプをローカル解析し、USBXHCI→WDF要求管理での停止を確認。
 対象機器と根本原因は未特定。上記資料の「次の修正・検証条件」を引き継ぐ。
@@ -10,14 +15,14 @@
 ユーザーから全出力共通の大量雑音報告があり、P0調査・修正を開始しました。
 以下のASIO API正常記録は音質保証ではありません。
 
-最終更新: 2026-12-02。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
+以下は2026-12-02時点の修復履歴。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
 
 ユーザーの願いは「MixAbleで本番のDJプレイを行い、フェーダーや5つのノブの
 動きごと保存して、Liveで失敗した場所を後から直す」こと。見た目の刷新より
 無音・ヘッドホン・操作データの欠落を優先した。USER_INTENT.mdの製品名、
 DDJ-RB中心の操作、液晶色、ノブ構成は維持している。
 
-## 引き継ぐブランチ
+## 12/02時点のブランチ（履歴）
 
 - `codex/audio-live-repair-20261130`
 - 土台: `muse/rekordbox-style-2` の `4782b6d`

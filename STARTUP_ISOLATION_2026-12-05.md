@@ -4,6 +4,29 @@
 根拠は [12/04のダンプ解析](KERNEL_INCIDENT_2026-12-04.md)。
 PR #13 / `codex/p0-audio-noise-20261202`。mainには統合していない。
 
+## 12/06追記 — パッケージ起動前の検証
+
+- ビルド前確認でmido/RtMidiをimportしていた箇所を廃止。
+  インストール記録と実ファイルの有無を確認する方式へ変更した。
+- `build.py` のimportでビルドが始まらないようmainを分離。
+  配布ビルドは停止し、隔離検証用の `--verify-isolation` だけを受け付ける。
+- PyInstallerのruntime hookを追加し、隔離検証ではアプリ本体より前に
+  音声/MIDIモジュールのimportを拒否する。通常の例外処理で握りつぶせない検証例外と、
+  拒否回数・ロード済みモジュールの確認を組み合わせる。
+- ソースの標準ライブラリ検証を19件へ拡張。パッケージ検証はGitHub Windows上だけで行う。
+  exeを成果物に含めず、確認用JSONと画面画像のみを保存する。
+- 今回の検証用パッケージはPyPIの依存で組み立てる。ASIO SDKからビルドしたDLL込みの
+  配布版と同一ではなく、手動接続・ASIOの安全性を証明する検証ではない。
+- `7de2b43` のWindows CIで19件の隔離検証と562 passed / 1 skippedを確認。
+  検証用exeも終了コード0。終了後の記録はガード有効、機器import試行0・ロード済み0、
+  音声ストリームなし。合成2曲を内部で処理しており、音声出力の試験ではない。
+  [CI結果・JSON/PNG](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47581023468)。
+  ビルド時のhidden import警告3件と未検証範囲もTEST_CHECKLIST.mdへ記録した。
+
+runtime hookの実行順は [PyInstaller公式仕様](https://pyinstaller.org/en/stable/when-things-go-wrong.html#changing-runtime-behavior)
+に基づく。これはテスト用のimportガードであり、OSやカーネルを隔離する仕組みではない。
+最新の実測結果は [TEST_CHECKLIST.md](TEST_CHECKLIST.md)。以下は12/05の変更記録。
+
 ## 今回変更した動作
 
 - `app.py`のimport、Window構築、通常のタイマー処理ではsounddevice/PortAudioを読み込まず、
@@ -44,7 +67,7 @@ open後の完了記録が書けない場合は取得したハンドルを解放�
   起動・待機・設定・終了、手動接続、失敗・解放、既存DSP・演奏記録・ALS処理を検証する。
   最新の全体結果は [TEST_CHECKLIST.md](TEST_CHECKLIST.md) に記載する。
 - GUIの画像はCIのoffscreen描画。実機再生、ドライバーの安全性、音質の証明には使わない。
-- CIからASIO DLLビルド、配布exeの生成・起動、実機一覧取得、exe成果物のアップロードを外した。
+- 12/05時点ではCIからASIO DLLビルド、配布exeの生成・起動、実機一覧取得、exe成果物のアップロードを外した。
   成果物は未接続画面のPNGのみ。過去に生成したexe成果物の使用停止は継続する。
 
 ## 未解決・次の作業
@@ -55,8 +78,8 @@ open後の完了記録が書けない場合は取得したハンドルを解放�
    カーネルドライバー由来の停止を防げるとは限らない。
 3. 実機再開は別の試験環境と具体的な手順を準備してから判断する。
    ユーザーのPCでの再現、ドライバー変更、Driver Verifier、USB抜き差し試験は実施しない。
-4. 配布再開前に、GUIだけの起動を配布パッケージでも再確認する必要がある。
-   build.pyと実機用 `--audio-smoke-test` は機器ライブラリに触れるため、今回このPCでは実行していない。
+4. 12/06に検証用パッケージの起動前ガードを追加。実際のASIO DLL込み配布パッケージと
+   手動接続の確認は依然必要。PyInstallerビルド・実機用 `--audio-smoke-test` はこのPCでは実行していない。
 5. 元の音質P0、通常ASIO/可変テンポ2デッキの処理時間超過、実聴・長時間演奏は未解決。
    音声接続の再開後、原音一致、MASTER/CUE、操作記録・Live出力を改めて検証する。
 
