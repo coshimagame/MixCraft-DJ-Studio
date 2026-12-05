@@ -16,6 +16,10 @@ def window(monkeypatch, tmp_path):
 
 
 def test_boot_tick_settings_and_close_stay_disconnected(window):
+    # Use the production stylesheet for CI evidence; do not inherit the
+    # runner's default white Qt theme or its 800px offscreen desktop size.
+    window.setStyleSheet(appmod.STYLE)
+    window.resize(1440, 1000)
     assert appmod.sd is None
     assert window.midi.backend is None
     for _ in range(10):
