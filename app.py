@@ -2620,6 +2620,7 @@ class Window(QMainWindow):
     def _release_stream(self, stream, role):
         # A failed stop must not skip close. Any uncertain teardown prohibits
         # subsequent opens in this process, including manual reconnect.
+        self._audio_generation = getattr(self, '_audio_generation', 0) + 1
         for operation in ('stop', 'close'):
             try:
                 self.device_journal.run('audio.' + operation,
@@ -2630,6 +2631,7 @@ class Window(QMainWindow):
                     self._failed_audio_streams.append(stream)
 
     def _close_streams(self):
+        self._audio_generation = getattr(self, '_audio_generation', 0) + 1
         for attr in ('cue_stream', 'stream'):
             stream = getattr(self, attr, None)
             if stream is not None:
@@ -2651,7 +2653,8 @@ class Window(QMainWindow):
                 self.audio_diagnostic_dialog.stop_original()
             self._close_streams()
             self.audio_device_name = self.hostapi_name = ''
-            self._status_fn = lambda lang: i18n.tr('audio_disconnected', lang)
+            status_key = 'audio_close_failed' if self._audio_close_failed else 'audio_disconnected'
+            self._status_fn = lambda lang, key=status_key: i18n.tr(key, lang)
             self._apply_status()
         finally:
             self._audio_busy = False
@@ -4279,7 +4282,7 @@ class Window(QMainWindow):
         # to apply the engine's command queue, and unapplied
         # commands mint no journal events — pump the queue here
         # so the performance capture survives a dead device.
-        if self.stream is None:
+        if self.stream is None and not self._audio_close_failed:
             self.engine.apply_pending()
         self._poll_recorder()
         try: self.journal.drain(self.engine)
@@ -4415,8 +4418,11 @@ class Window(QMainWindow):
         # before the drain below.
         if self._recording:
             self._stop_recording(show_dialog=False)
-            self.engine.apply_pending()
         self._close_streams()
+        # Apply the final controls/rec_stop only after the stream is confirmed
+        # closed. An uncertain in-flight callback may still own engine state.
+        if not self._audio_close_failed:
+            self.engine.apply_pending()
         self.journal.drain(self.engine)
         self.journal.file.close()
         event.accept()

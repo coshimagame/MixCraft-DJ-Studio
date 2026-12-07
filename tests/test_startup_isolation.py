@@ -100,3 +100,38 @@ def test_uncertain_factory_cleanup_blocks_connection(window, monkeypatch):
         window._open_stream(None, None)
     assert window._audio_close_failed
     assert window._failed_audio_streams == [resource]
+
+
+def test_failed_disconnect_retires_callbacks_and_gui_does_not_take_engine(window, monkeypatch):
+    import numpy as np
+    from audio_diagnostics import DeviceCallback
+    calls = []
+    callback = DeviceCallback(lambda *args: calls.append('render'), window, 48000)
+    class Stream:
+        def stop(self):
+            raise OSError('stop uncertain')
+        def close(self):
+            raise OSError('close uncertain')
+    window.stream = Stream()
+    window.disconnect_audio()
+    monkeypatch.setattr(window.engine, 'apply_pending', lambda: calls.append('apply'))
+    window.tick()
+    out = np.full((256, 2), np.nan, np.float32)
+    callback(out, len(out), None, None)
+    np.testing.assert_array_equal(out, 0)
+    assert calls == []
+    assert window._audio_close_failed
+    assert window.status.text() == appmod.i18n.tr('audio_close_failed', window.lang)
+
+
+def test_close_applies_final_controls_only_after_stopping_stream(window, monkeypatch):
+    order = []
+    class Stream:
+        def stop(self):
+            order.append('stop')
+        def close(self):
+            order.append('close')
+    window.stream = Stream()
+    monkeypatch.setattr(window.engine, 'apply_pending', lambda: order.append('apply'))
+    window.close()
+    assert order[:3] == ['stop', 'close', 'apply']

@@ -170,6 +170,43 @@ def test_final_boundary_counts_and_silences_nonfinite_or_exceptions():
     assert owner.audio_telemetry.exceptions==1
 
 
+@pytest.mark.parametrize('reason', ['generation', 'closing', 'close_failed'])
+def test_retired_callback_is_silent_and_cannot_consume_engine_commands(reason):
+    calls = []
+    owner = SimpleNamespace(audio_telemetry=AudioTelemetry(), _audio_generation=3)
+    callback = DeviceCallback(lambda *args: calls.append(True), owner, 44100)
+    if reason == 'generation':
+        owner._audio_generation += 1
+    elif reason == 'closing':
+        owner._closing = True
+    else:
+        owner._audio_close_failed = True
+    out = np.full((257, 4), np.nan, np.float32)
+    callback(out, len(out), None, None)
+    np.testing.assert_array_equal(out, 0)
+    assert calls == []
+    assert owner.audio_telemetry.snapshot()['quiesced_callbacks'] == 1
+
+
+def test_retirement_during_a_block_mutes_it_and_cannot_revive_old_callback():
+    owner = SimpleNamespace(audio_telemetry=AudioTelemetry(), _audio_generation=1)
+    calls = []
+    def retiring(out, *args):
+        calls.append(True)
+        owner._audio_generation += 1
+        out.fill(.25)
+    old = DeviceCallback(retiring, owner, 48000)
+    out = np.empty((256, 2), np.float32)
+    old(out, len(out), None, None)
+    np.testing.assert_array_equal(out, 0)
+    current = DeviceCallback(lambda out, *args: out.fill(.1), owner, 48000)
+    current(out, len(out), None, None)
+    np.testing.assert_array_equal(out, np.float32(.1))
+    old(out, len(out), None, None)
+    np.testing.assert_array_equal(out, 0)
+    assert calls == [True]
+
+
 def test_streaming_resampler_rejects_out_of_band_alias_fft():
     cursor=0
     def source(out,n,*_):

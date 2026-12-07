@@ -59,6 +59,7 @@ class AudioTelemetry:
     def __init__(self):
         self.count = self.frames = self.status_count = self.underflows = 0
         self.nonfinite = self.over_one = self.exceptions = self.deadline_misses = 0
+        self.quiesced = 0
         self.seconds = self.max_seconds = self.peak = 0.0
         self.last_frames = self.min_frames = self.max_frames = 0
         self.rate = 0
@@ -80,7 +81,8 @@ class AudioTelemetry:
                     deadline_misses=self.deadline_misses, status_count=self.status_count,
                     output_underflows=self.underflows, nonfinite_samples=self.nonfinite,
                     over_full_scale_samples=self.over_one, peak=self.peak,
-                    callback_exceptions=self.exceptions,last_error=self.last_error)
+                    callback_exceptions=self.exceptions,last_error=self.last_error,
+                    quiesced_callbacks=self.quiesced)
 
 
 class DeviceCallback:
@@ -88,11 +90,23 @@ class DeviceCallback:
     def __init__(self, callback, owner, rate, cue_endpoint=False):
         self.callback, self.owner, self.rate = callback, owner, rate
         self.cue_endpoint = cue_endpoint
+        self.generation = getattr(owner, '_audio_generation', 0)
         self.telemetry = owner.audio_cue_telemetry if cue_endpoint else owner.audio_telemetry
+
+    def _retired(self):
+        return (getattr(self.owner, '_closing', False)
+                or getattr(self.owner, '_audio_close_failed', False)
+                or self.generation != getattr(self.owner, '_audio_generation', 0))
 
     def __call__(self, out, frames, time_info, status):
         started = time.perf_counter()
         meter = self.telemetry
+        # A stop/close failure can leave a native stream calling us. It must
+        # not continue consuming commands, recording, or touching DJ state.
+        if self._retired():
+            out.fill(0)
+            meter.quiesced += 1
+            return
         try:
             original = getattr(self.owner, 'diagnostic_original', None) if not self.cue_endpoint else None
             if original is not None:
@@ -117,6 +131,11 @@ class DeviceCallback:
             out.fill(0)
             meter.exceptions += 1
             meter.last_error = str(exc)
+        # The UI may retire this callback while numpy releases the GIL. A
+        # block already in flight must not become audible after retirement.
+        if self._retired():
+            out.fill(0)
+            meter.quiesced += 1
         elapsed = time.perf_counter() - started
         if meter.previous_start is not None:
             meter.max_start_gap_seconds = max(meter.max_start_gap_seconds,
