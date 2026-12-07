@@ -1,5 +1,27 @@
 # Test checklist
 
+## 2026-12-07 — 音声CPU負荷・切断後の処理
+
+**使用・配布停止を継続。カーネル障害と実機品質の合格判定ではない。**
+
+- [x] 最終コード `002c1e63dc2964679dc25e0e47e8faa74d981059`: Windows 597 passed / 1 skipped / 既存Qt警告3件
+- [x] 標準ライブラリだけの起動分離検証19件成功
+- [x] 変更前の固定参照に対するDSP回帰29件（PCM、サンプル順、固定容量、左右分離、操作内容・時刻）
+- [x] 大音量→微小音での累積和精度低下を検出・修正し、同じ許容差で合格
+- [x] 切断後の世代違い・終了中・終了失敗の呼び出しは無音化し、エンジンへ入らない
+- [x] 計算途中での世代変更、終了失敗後のGUI処理抑止、正常終了の操作保存順序・二重終了
+- [x] 同一Windows CIで変更前後のCPUを比較。2デッキ・テンポ変更・ノブ操作時の平均時間31%減
+- [x] 最終コードの検証用exeもCIで起動・終了。実機import試行0・ロード済み0・音声ストリームなし
+- [ ] 実ASIO・物理MASTER/CUE・実曲の聴感・録音/GUI/解析同時負荷・長時間演奏
+- [ ] カーネル障害の根本原因と再開条件の確定
+
+[最終Windows CI](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47814529897)。
+成果物はCPUのJSON、画面PNG、パッケージ確認JSONのみ。exeの取得・配布・ローカル起動なし。
+パッケージ検証の [JSON/PNG](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47814529897/artifacts/16056833269)。
+前回からのhidden import警告3件は残る（pycparser.lextab / pycparser.yacctab / scipy.special._cdflib）。
+skipは既存の個人ファイル依存テスト。速度比較の条件・限界とMUSE向け残件は
+[DSP_PERFORMANCE_2026-12-07.md](DSP_PERFORMANCE_2026-12-07.md)。
+
 ## 2026-12-06 — 検証用exeの起動から終了までをCIで確認
 
 **使用・配布停止を継続。実機再生・ASIO・カーネル障害の解消確認ではない。**
