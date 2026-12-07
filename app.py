@@ -54,6 +54,7 @@ def _import_audio_backend():
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import upfirdn
 from queue import SimpleQueue
 from PySide6.QtCore import (Qt, QTimer, Signal, QObject, QEvent,
     QRect, QRectF, QPointF)
@@ -121,19 +122,34 @@ class _NativeRateCallback:
         self.kernel = (kernel / kernel.sum(axis=1, keepdims=True)
                        ).astype(np.float32)
         self.offsets = np.arange(self.taps)
+        # upfirdn uses h[r + l*den] at input position floor(t/den)-l.
+        # Our existing kernel reads oldest->newest, so reverse its tap axis
+        # before interleaving phases. Coefficients and FIR delay do not change.
+        self._fir = self.kernel[:, ::-1].T.ravel().copy()
+        # One reusable phase-alignment buffer, not one full filter per phase.
+        self._aligned_fir = np.zeros(len(self._fir) + self.step - 1, np.float32)
 
     def __call__(self, outdata, frames, time_info, status):
         if frames == 0:
             return
-        positions = self.phase + np.arange(frames) * self.step
+        phase = self.phase
         end = self.phase + frames * self.step
         count, self.phase = divmod(end, self.den)
         block = np.empty((count, self.channels), np.float32)
         self.callback(block, count, time_info, status)
         data = np.concatenate((self.history, block), axis=0)
-        indices = positions[:, None] // self.den + self.offsets
-        weights = self.kernel[positions % self.den]
-        outdata[:] = np.einsum('ntc,nt->nc', data[indices], weights)
+        # Align the convolution time to upfirdn's downsampling grid. This
+        # preserves arbitrary block lengths and fractional phase without
+        # materializing a (frames, taps, channels) gather on every callback.
+        first_time = (self.taps - 1) * self.den + phase
+        pad = (-first_time) % self.step
+        start = (first_time + pad) // self.step
+        self._aligned_fir[:pad] = 0
+        self._aligned_fir[pad:pad + len(self._fir)] = self._fir
+        self._aligned_fir[pad + len(self._fir):] = 0
+        filtered = upfirdn(self._aligned_fir, data, up=self.den,
+                          down=self.step, axis=0)
+        outdata[:] = filtered[start:start + frames]
         self.history = data[-(self.taps - 1):].copy()
 
 # ---------------------------------------------------------------------------

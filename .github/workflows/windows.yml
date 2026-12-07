@@ -27,11 +27,15 @@ jobs:
         env:
           MIXABLE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python tools/profile_audio_offline.py
+      - name: Compare output SRC CPU and allocations (no device or GUI)
+        env:
+          MIXABLE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python tools/profile_output_src.py
       - name: Save CPU measurements (JSON only)
         uses: actions/upload-artifact@v4
         with:
           name: MixAble-offline-cpu-evidence
-          path: artifacts/cpu/audio-cpu.json
+          path: artifacts/cpu/*.json
       - name: Build private verification package (no ASIO SDK / release)
         run: |
           python -m pip install pyinstaller==6.22.3

@@ -18,6 +18,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def load_converter():
+    """Load only the converter class; callers install their import guard first."""
+    import numpy as np
+    from scipy.signal import upfirdn
+    tree = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
+    node = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                and n.name == '_NativeRateCallback')
+    ns = {'np': np, 'math': math, 'upfirdn': upfirdn}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), 'app.py', 'exec'), ns)
+    return ns['_NativeRateCallback']
+
+
 def main():
     if os.environ.get('GITHUB_ACTIONS') != 'true':
         raise SystemExit('This benchmark runs only on the isolated CI host.')
@@ -28,12 +40,7 @@ def main():
     sys.path.insert(0, str(ROOT / 'tests'))
     from reference_wsola import ReferenceOnePole, ReferenceTimeStretcher
     # Compile only the pure converter, without importing app or Qt.
-    tree = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef)
-                and n.name == '_NativeRateCallback')
-    ns = {'np': np, 'math': math}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), 'app.py', 'exec'), ns)
-    converter = ns['_NativeRateCallback']
+    converter = load_converter()
     t = np.arange(12 * engine.RATE) / engine.RATE
     rng = np.random.default_rng(1207)
     audio = np.column_stack((.2*np.sin(2*np.pi*440*t) + .04*rng.standard_normal(len(t)),
