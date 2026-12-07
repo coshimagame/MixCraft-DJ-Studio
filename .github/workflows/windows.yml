@@ -23,6 +23,13 @@ jobs:
         run: python tools/check_startup_isolation.py
       - name: Test with real hardware imports forbidden
         run: python -m pytest -q
+      - name: Measure offline audio CPU (no device or GUI)
+        run: python tools/profile_audio_offline.py
+      - name: Save CPU measurements (JSON only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixAble-offline-cpu-evidence
+          path: artifacts/cpu/audio-cpu.json
       - name: Build private verification package (no ASIO SDK / release)
         run: |
           python -m pip install pyinstaller==6.22.3
