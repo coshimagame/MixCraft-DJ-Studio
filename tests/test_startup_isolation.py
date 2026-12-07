@@ -135,3 +135,5 @@ def test_close_applies_final_controls_only_after_stopping_stream(window, monkeyp
     monkeypatch.setattr(window.engine, 'apply_pending', lambda: order.append('apply'))
     window.close()
     assert order[:3] == ['stop', 'close', 'apply']
+    window.close()
+    assert order == ['stop', 'close', 'apply']

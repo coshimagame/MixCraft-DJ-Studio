@@ -4407,6 +4407,9 @@ class Window(QMainWindow):
         if (x, y) != (frame.x(), frame.y()):
             self.move(x, y)
     def closeEvent(self,event):
+        if getattr(self, '_close_complete', False):
+            event.accept()
+            return
         self._closing = True
         self.timer.stop()
         if self.audio_diagnostic_dialog is not None:
@@ -4425,6 +4428,7 @@ class Window(QMainWindow):
             self.engine.apply_pending()
         self.journal.drain(self.engine)
         self.journal.file.close()
+        self._close_complete = True
         event.accept()
 
 STYLE = (
