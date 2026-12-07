@@ -1,5 +1,25 @@
 # Test checklist
 
+## 2026-12-08 — 出力SRCのCPU・一時メモリ改善
+
+**使用・配布停止を継続。実機再生とカーネル障害の合格判定ではない。**
+
+- [x] `d3fe31f2d38599af1030474cd8e70f2ed2f5ccb4`: Windows 648 passed / 1 skipped / 既存Qt警告3件
+- [x] 起動分離の標準ライブラリ検証19件、検証用exeのCI起動・終了成功
+- [x] 旧SRCとの比較51件: 4種類のレート変換、2/4ch、6種の信号、変則ブロック、147位相
+- [x] PCM差3e-7以内、係数・遅延・位相・履歴・入力サンプル数・呼出時刻情報の一致
+- [x] 2デッキのMASTER/CUE、録音用PCM、フェーダー/ノブのイベント内容・時刻を維持
+- [x] 同一CIの比較で256frames/4chのSRC平均時間61%減、512frames/4chは72%減
+- [x] 512frames/4chの一時割り当てピーク1,411,651→137,568 bytes（ネイティブメモリ全体ではない）
+- [x] 機器import試行0・ロード済み0・音声ストリームなし。成果物はJSON/PNGのみ
+- [ ] 実機ASIO、GUI/GIL競合、録音/解析同時負荷、長時間演奏、実曲聴感、物理MASTER/CUE
+- [ ] カーネル障害の根本原因と再開条件
+
+[Windows CI](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/47946340932)。
+前回からのhidden import警告3件は残る（pycparser.lextab / pycparser.yacctab / scipy.special._cdflib）。
+skipは既存の個人ファイル依存テスト。計測条件・数値・限界は [OUTPUT_SRC_2026-12-08.md](OUTPUT_SRC_2026-12-08.md)。
+このPCではアプリ・DSP・音声/MIDIの実行をせず、静的なソース確認とCI結果JSONの読取だけを行った。
+
 ## 2026-12-07 — 音声CPU負荷・切断後の処理
 
 **使用・配布停止を継続。カーネル障害と実機品質の合格判定ではない。**
