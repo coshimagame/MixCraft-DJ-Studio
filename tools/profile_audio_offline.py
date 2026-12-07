@@ -25,6 +25,8 @@ def main():
     install()  # Before numpy/engine or any application dependency.
     import numpy as np
     import engine
+    sys.path.insert(0, str(ROOT / 'tests'))
+    from reference_wsola import ReferenceOnePole, ReferenceTimeStretcher
     # Compile only the pure converter, without importing app or Qt.
     tree = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef)
@@ -80,7 +82,21 @@ def main():
     cases = [(48000, 256, False, False), (48000, 256, True, False),
              (48000, 512, True, False), (44100, 256, True, False),
              (44100, 512, True, False), (44100, 256, True, True)]
-    results = [run_case(*case) for case in cases]
+    current = engine._TimeStretcher, engine._OnePole
+    versions = {'reference_9bb59ff': (ReferenceTimeStretcher, ReferenceOnePole),
+                'optimized': current}
+    results = []
+    try:
+        # Alternate order to reduce warm-up/host-load bias. The source, input,
+        # controls and converter are identical; only these two DSP classes vary.
+        for repeat in range(3):
+            order = list(versions) if repeat % 2 == 0 else list(reversed(versions))
+            for case in cases:
+                for name in order:
+                    engine._TimeStretcher, engine._OnePole = versions[name]
+                    results.append(dict(implementation=name, repeat=repeat, **run_case(*case)))
+    finally:
+        engine._TimeStretcher, engine._OnePole = current
     profile = cProfile.Profile()
     run_case(44100, 256, True, True, blocks=300, profile=profile)
     hot = []
@@ -92,7 +108,8 @@ def main():
     assert access == dict(active=True, blocked_attempts=[], loaded_modules=[])
     report = dict(scope='offline synthetic CPU only; no GUI, hardware, playback, or deadline certification',
                   python=platform.python_version(), platform=platform.platform(),
-                  commit=os.environ.get('GITHUB_SHA'), cases=results, hot_functions=hot,
+                  checkout_sha=os.environ.get('GITHUB_SHA'),
+                  source_sha=os.environ.get('MIXABLE_SOURCE_SHA'), cases=results, hot_functions=hot,
                   device_access=access)
     dest = ROOT / 'artifacts/cpu/audio-cpu.json'
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -419,9 +419,16 @@ class _OnePole:
         prefix = int(changed[-1]+2) if len(changed) else 0
         y = np.empty_like(x, dtype=np.float64)
         state = self.state
+        # A moving knob used to create several two-element arrays per sample.
+        # Scalar stereo state preserves the recurrence without those temporaries.
+        left, right = float(state[0]), float(state[1])
         for i in range(prefix):
-            state = state + alpha[i] * (x[i] - state)
-            y[i] = state
+            a = float(alpha[i])
+            left += a * (float(x[i, 0]) - left)
+            right += a * (float(x[i, 1]) - right)
+            y[i, 0], y[i, 1] = left, right
+        if prefix:
+            state = np.array([left, right])
         if prefix < len(x):
             a = float(alpha[-1])
             y[prefix:], _ = lfilter([a], [1, -(1-a)], x[prefix:], axis=0,
@@ -463,13 +470,18 @@ class _TimeStretcher:
 
     def __init__(self):
         self.win = np.hanning(STRETCH_WINDOW).astype(np.float64)
+        # Fixed working storage, including room for a final partial hop.
+        # Large offline reads are emitted in hops instead of growing this area.
+        capacity = 16384 + STRETCH_WINDOW + STRETCH_HOP
+        self.out = np.zeros((capacity, 2), dtype=np.float64)
+        self.env = np.zeros(capacity, dtype=np.float64)
         self.expected = None
         self.reset(0.0)
 
     def reset(self, position):
         self.ana = float(position)   # nominal source start of the next window
-        self.out = np.zeros((0, 2), dtype=np.float64)
-        self.env = np.zeros(0, dtype=np.float64)
+        self.out.fill(0)
+        self.env.fill(0)
         self.head = 0                # frames of `out` already emitted
         self.synth = 0               # output index the next window lands on
         self.primed = False
@@ -483,6 +495,9 @@ class _TimeStretcher:
         resample path's index mapping; non-loop reads past the
         track end (and before 0) come back as silence."""
         total = len(audio)
+        # The common read is contiguous; avoid building and gathering indices.
+        if 0 <= start and start + count <= total and (loop is None or start + count <= loop[1]):
+            return audio[start:start + count].astype(np.float64)
         idx = start + np.arange(count)
         if loop is not None:
             lo, hi = loop
@@ -513,19 +528,23 @@ class _TimeStretcher:
             if np.max(np.abs(ref)) > 1e-9:
                 cand = self._source(audio, int(round(nominal)) - TOL,
                                     overlap + 2 * TOL, loop).mean(axis=1)
-                scores = np.correlate(cand, ref, mode='valid')
-                energy = np.sqrt(np.convolve(
-                    cand * cand, np.ones(overlap), mode='valid'))
+                scores = correlate(cand, ref, mode='valid', method='fft')
+                squared = cand * cand
+                cumulative = np.empty(len(cand) + 1, dtype=np.float64)
+                cumulative[0] = 0
+                np.cumsum(squared, out=cumulative[1:])
+                energy = np.sqrt(np.maximum(cumulative[overlap:] - cumulative[:-overlap], 0))
                 scores = scores / (energy + 1e-9)
+                # Periodic/DC passages may have numerically tied candidates.
+                # Preserve the reference's tie decision instead of allowing
+                # FFT/cumulative-sum rounding to choose a different source jump.
+                best = float(np.max(scores))
+                if np.count_nonzero(scores >= best - 1e-10 * max(1.0, abs(best))) > 1:
+                    scores = np.correlate(cand, ref, mode='valid') / (
+                        np.sqrt(np.convolve(squared, np.ones(overlap), mode='valid')) + 1e-9)
                 chosen += int(np.argmax(scores)) - TOL
         src = self._source(audio, chosen, W, loop)
         end = self.synth + W
-        if len(self.out) < end:
-            pad = end - len(self.out)
-            self.out = np.concatenate(
-                [self.out, np.zeros((pad, 2), dtype=np.float64)])
-            self.env = np.concatenate(
-                [self.env, np.zeros(pad, dtype=np.float64)])
         self.out[self.synth:end] += src * self.win[:, None]
         self.env[self.synth:end] += self.win
         self.ana = nominal + HOP * rate
@@ -537,21 +556,27 @@ class _TimeStretcher:
         consumed at `rate` source frames per output frame (the
         caller advances the deck position by frames * rate, the
         same accounting as the resample path)."""
-        while self.synth < self.head + frames:
-            self._place_window(audio, rate, loop)
-        seg = self.out[self.head:self.head + frames]
-        env = self.env[self.head:self.head + frames]
-        out = np.zeros((frames, 2), dtype=np.float64)
-        ok = env > 1e-4
-        if np.any(ok):
-            out[ok] = seg[ok] / env[ok, None]
-        self.head += frames
-        if self.head >= 16384:   # compact the consumed prefix
-            self.out = self.out[self.head:].copy()
-            self.env = self.env[self.head:].copy()
-            self.synth -= self.head
-            self.head = 0
-        return out.astype(np.float32)
+        out = np.zeros((frames, 2), dtype=np.float32)
+        written = 0
+        while written < frames:
+            count = min(STRETCH_HOP, frames - written)
+            while self.synth < self.head + count:
+                self._place_window(audio, rate, loop)
+            seg = self.out[self.head:self.head + count]
+            env = self.env[self.head:self.head + count]
+            np.divide(seg, env[:, None], out=out[written:written + count],
+                      where=(env > 1e-4)[:, None])
+            written += count
+            self.head += count
+            if self.head >= 16384:
+                remaining = self.synth + STRETCH_WINDOW - STRETCH_HOP - self.head
+                self.out[:remaining] = self.out[self.head:self.head + remaining].copy()
+                self.env[:remaining] = self.env[self.head:self.head + remaining].copy()
+                self.out[remaining:] = 0
+                self.env[remaining:] = 0
+                self.synth -= self.head
+                self.head = 0
+        return out
 
 
 def _new_deck():
