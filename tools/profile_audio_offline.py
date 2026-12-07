@@ -73,7 +73,7 @@ def main():
         assert np.isfinite(out).all()
         assert all(d['position'] > 0 for d in eng.decks)
         budget = frames / rate * 1000
-        return dict(output_rate=rate, frames=frames, decks=2, key_lock=stretch,
+        return dict(output_rate=rate, frames=frames, decks=2, key_lock=True, tempo_changed=stretch,
                     moving_controls=moving, blocks=blocks, budget_ms=budget,
                     mean_ms=float(np.mean(elapsed)), p50_ms=float(np.percentile(elapsed, 50)),
                     p99_ms=float(np.percentile(elapsed, 99)), max_ms=max(elapsed),

@@ -533,13 +533,19 @@ class _TimeStretcher:
                 cumulative = np.empty(len(cand) + 1, dtype=np.float64)
                 cumulative[0] = 0
                 np.cumsum(squared, out=cumulative[1:])
-                energy = np.sqrt(np.maximum(cumulative[overlap:] - cumulative[:-overlap], 0))
+                energy_squared = np.maximum(cumulative[overlap:] - cumulative[:-overlap], 0)
+                energy = np.sqrt(energy_squared)
                 scores = scores / (energy + 1e-9)
-                # Periodic/DC passages may have numerically tied candidates.
+                # A quiet window following a loud one can lose its energy in
+                # prefix-sum subtraction. Use direct sums in that condition;
+                # a wrong winner here can shift the next audible transient.
+                uncertain_energy = np.any(energy_squared <=
+                    32 * np.finfo(np.float64).eps * len(cand) * cumulative[-1])
+                # Periodic/DC passages may also have numerically tied candidates.
                 # Preserve the reference's tie decision instead of allowing
                 # FFT/cumulative-sum rounding to choose a different source jump.
                 best = float(np.max(scores))
-                if np.count_nonzero(scores >= best - 1e-10 * max(1.0, abs(best))) > 1:
+                if uncertain_energy or np.count_nonzero(scores >= best - 1e-10 * max(1.0, abs(best))) > 1:
                     scores = np.correlate(cand, ref, mode='valid') / (
                         np.sqrt(np.convolve(squared, np.ones(overlap), mode='valid')) + 1e-9)
                 chosen += int(np.argmax(scores)) - TOL
