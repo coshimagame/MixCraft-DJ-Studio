@@ -57,7 +57,7 @@ import soundfile as sf
 from scipy.signal import upfirdn
 from queue import SimpleQueue
 from PySide6.QtCore import (Qt, QTimer, Signal, QObject, QEvent,
-    QRect, QRectF, QPointF)
+    QRect, QRectF, QPointF, QThread)
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics,
     QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -1505,7 +1505,11 @@ class Deck(QFrame):
         self.load = QPushButton('Load / 読込')
         self.load.clicked.connect(self.choose)
         self.play = QPushButton('▶ Play / 再生')
-        self.play.clicked.connect(lambda: window.engine.command('play', index, not window.engine.decks[index]['playing']))
+        # Toggle resolved by the engine at application time, so
+        # rapid presses each count once (the old lambda read the
+        # applied state at click time and collapsed double
+        # presses queued before the next audio block).
+        self.play.clicked.connect(lambda: window.engine.command('play_toggle', index))
         self.cue = QPushButton('■ Reset / 先頭')
         self.cue.clicked.connect(self.reset)
         transport_box = QWidget()
@@ -1733,12 +1737,15 @@ class Deck(QFrame):
         sync = QPushButton('SYNC'); sync.setCheckable(True)
         self.sync = sync
         sync.setToolTip('Tempo + beat-phase sync / テンポ＋拍位相同期（グリッドが確かな時）。音程も変わります。')
-        # Pass 35: the pad is modal now — Window.on_sync_pad
-        # owns what a press means (AUTO SYNC on: switch the
-        # mode off; off: the pass-26 manual engage). The DDJ-RB
-        # pad clicks this same button (midi_input), so the
-        # hardware follows for free.
-        sync.toggled.connect(lambda on, i=index: window.on_sync_pad(i, on))
+        # Pass 35: the pad is modal — AUTO SYNC on: a press
+        # switches the mode off; off: the press toggles the
+        # pass-26 manual engage. Since 2026-12-12 the modal
+        # decision is the engine's 'sync_pad' command, resolved
+        # at application time in queue order (rapid presses and
+        # DDJ-RB pad presses, which now dispatch straight to the
+        # engine, behave identically). Tick paints the checked
+        # state from the engine's sync flag.
+        sync.clicked.connect(lambda _checked=False, i=index: window.engine.command('sync_pad', i))
         pads_row = QHBoxLayout()
         pads_row.setSpacing(5)
         for button in [cue_set, cue_jump, hot1, hot1s, quant, sync]:
@@ -3604,7 +3611,14 @@ class Window(QMainWindow):
             return
         self.set_bpm_now = bpm
         self.engine.command('set_bpm', None, bpm)
-        self.set_dial.set_bpm(bpm)
+        # The DDJ-RB TEMPO faders reach this door on the MIDI
+        # receive thread (2026-12-12 performance lane): the
+        # engine command and the plain scalar above are safe
+        # there, the dial widget is not — tick() syncs the dial
+        # from set_bpm_now within 40 ms.
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() is app.thread():
+            self.set_dial.set_bpm(bpm)
     def _on_auto_sync_chip(self, on):
         """Pass 35: the AUTO SYNC chip by the SET BPM dial —
         the mode's own switch (the SYNC pads only ever switch
@@ -3631,19 +3645,14 @@ class Window(QMainWindow):
                 f'background:transparent;color:{COLOR_LCD_INK_DIM};'
                 'border:1px solid rgba(34,43,28,0.35);border-radius:2px;'
                 'font-size:11px;font-weight:700;padding:2px 8px')
-    def on_sync_pad(self, index, on):
-        """Pass 35: the SYNC pad is modal. While AUTO SYNC is
-        on, a pad press switches AUTO SYNC off (the chip by the
-        SET BPM dial is the way back on) — the pad is the
-        mode's off-switch the user's hand is already on. With
-        AUTO SYNC off, the pad is exactly the pass-26 manual
-        per-deck engage it always was. The pad's lit state is
-        not decided here: tick() paints it from the engine's
-        per-deck sync flag, as before."""
-        if self.engine.auto_sync:
-            self.engine.command('auto_sync', None, False)
-        else:
-            self.engine.command('sync', index, bool(on))
+    def on_sync_pad(self, index, on=None):
+        """Compatibility door: the modal decision moved into
+        the engine's 'sync_pad' command (2026-12-12), resolved
+        at application time so rapid presses and DDJ-RB presses
+        cannot collapse against stale state. `on` is ignored —
+        a press is a press. The pad's lit state is painted by
+        tick() from the engine's per-deck sync flag."""
+        self.engine.command('sync_pad', index)
     def standby_deck(self):
         """The deck a set-list double-click loads onto (pass 24):
         the one not playing; when both are stopped (or both are
@@ -4390,8 +4399,45 @@ class Window(QMainWindow):
         self.meter.setToolTip(f'Limiter: {self.engine.overloads} / Audio status: {self.audio_status_count}')
         self.cross.setEnabled(self.engine.preview is None)
         self.preview_button.setEnabled(self.engine.preview is None)
-        # Drain an existing MIDI connection and update LEDs; never connect.
+        self._sync_controls_from_engine()
+        # Drain the MIDI GUI lane and update LEDs; never connect.
+        # Performance gestures already dispatched on receipt.
         self.midi.poll()
+    def _sync_controls_from_engine(self):
+        """Reflect engine state onto the mixer widgets (tick,
+        GUI thread). DDJ-RB performance gestures dispatch
+        straight to the engine since 2026-12-12, bypassing the
+        widgets, so the screen follows the hands from here —
+        signals blocked, so the reflection never echoes back
+        into the engine as a second command, and a widget the
+        mouse is currently dragging is left alone. The SET BPM
+        dial follows set_bpm_now the same way (TEMPO fader
+        moves arrive on the MIDI thread)."""
+        for widget, d in zip(self.decks, self.engine.decks):
+            targets = {'gain': d['gain'] * 50,
+                       'eq_high': d['eq_high'] * 50,
+                       'eq_mid': d['eq_mid'] * 50,
+                       'eq_low': d['eq_low'] * 50,
+                       'filter': d['filter'] * 100}
+            for action, knob in widget.controls.items():
+                if knob._drag_start is None:
+                    knob.blockSignals(True)
+                    knob.setValue(round(targets[action]))
+                    knob.blockSignals(False)
+            if not widget.volume.isSliderDown():
+                widget.volume.blockSignals(True)
+                widget.volume.setValue(round(d['volume'] * 100))
+                widget.volume.blockSignals(False)
+        if self.master._drag_start is None:
+            self.master.blockSignals(True)
+            self.master.setValue(round(self.engine.master * 100))
+            self.master.blockSignals(False)
+        if self.engine.preview is None and not self.cross.isSliderDown():
+            self.cross.blockSignals(True)
+            self.cross.setValue(round(self.engine.cross * 1000))
+            self.cross.blockSignals(False)
+        if self.set_dial.bpm != self.set_bpm_now:
+            self.set_dial.set_bpm(self.set_bpm_now)
     def showEvent(self, event):
         super().showEvent(event)
         if not self._fit_done:
