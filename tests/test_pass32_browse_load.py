@@ -137,7 +137,7 @@ def _rig(win):
     backend = FakeBackend()
     ctl = MidiController(win, backend=backend)
     win.midi = ctl
-    ctl.poll(now=100.0)
+    ctl.connect()
     assert ctl.connected
     return backend, ctl
 

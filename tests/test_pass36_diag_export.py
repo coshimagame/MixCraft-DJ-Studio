@@ -208,8 +208,9 @@ def rig(window, monkeypatch, tmp_path):
 def test_click_rb_failed_writes_desktop_copy_and_dialog(window, rig):
     state, desktop = rig
     state['diag'] = RB_FAILED
+    save_audio_diagnostics(window.data_dir, RB_FAILED)
     window.diag_button.click()
-    assert state['refreshes'] == 1          # refresh came first
+    assert state['refreshes'] == 0          # export never touches hardware
     dest = desktop / 'MixAble-audio-diagnostics.json'
     assert dest.is_file()
     kind, title, text = FakeBox.calls[-1]
@@ -221,6 +222,7 @@ def test_click_rb_failed_writes_desktop_copy_and_dialog(window, rig):
 def test_click_healthy_dialog_names_the_active_output(window, rig):
     state, desktop = rig
     state['diag'] = HEALTHY
+    save_audio_diagnostics(window.data_dir, HEALTHY)
     window.diag_button.click()
     assert (desktop / 'MixAble-audio-diagnostics.json').is_file()
     text = FakeBox.calls[-1][2]
@@ -231,7 +233,7 @@ def test_click_without_any_record_says_so_plainly(window, rig):
     state, desktop = rig
     state['diag'] = None                    # refresh wrote nothing
     window.diag_button.click()
-    assert state['refreshes'] == 1
+    assert state['refreshes'] == 0
     assert not (desktop / 'MixAble-audio-diagnostics.json').exists()
     text = FakeBox.calls[-1][2]
     assert text == i18n.tr('diag_missing', 'jp')

@@ -1,13 +1,43 @@
 # MUSE引き継ぎ — MixAble 音声 / Live修復
 
-最終更新: 2026-12-02。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
+12/12の最新依頼: [MUSEへの調査・改善プロンプト](MUSE_INVESTIGATION_REQUEST_2026-12-12.md)。
+[実機確認計画・音質とDDJ応答性の判定案](HARDWARE_VALIDATION_PLAN_2026-12-12.md) を追加。
+保存済みダンプ/配布物のハッシュ一致を再確認。0x139の根本原因は未特定。
+MIDIの40ms GUI処理、PLAY連打の条件、CUE release、ジョグ方式を静的確認した。
+製品コード・既存テストは今回変更していない。実機実行は計画への明示承認後、配布停止とDraftを維持。
+
+12/08の最新変更: [出力SRCのCPU・一時メモリ削減](OUTPUT_SRC_2026-12-08.md)。
+`d3fe31f`: 648 passed / 1 skipped、起動分離19件、検証用exeのCI起動・終了成功。
+256frames/4chの変換平均時間61%減。録音用PCM・操作イベントは保持。実機再開・配布は保留。
+
+12/07の最新変更: [2デッキのCPU負荷・切断後の処理](DSP_PERFORMANCE_2026-12-07.md)。
+同一CIでテンポ変更＋ノブ操作のCPU平均時間31%減。PCMと操作イベントは変更前と比較。
+最終コード `002c1e6`: 597 passed / 1 skipped、起動分離19件、検証用exeのCI起動・終了成功。
+使用・配布停止は継続。実機再開済みとは案内しないこと。
+
+**12/04の最優先は [起動時カーネル障害・使用停止](KERNEL_INCIDENT_2026-12-04.md)。実機テストを再開しないこと。**
+12/05の最新変更: [起動・機器接続の分離と次の検証条件](STARTUP_ISOLATION_2026-12-05.md)。
+12/06: 同資料へ検証用パッケージの起動前ガードとビルド前確認の変更を追記。
+現在の引き継ぎ先は `codex/p0-audio-noise-20261202` / [Draft PR #13](https://github.com/coshimagame/MixCraft-DJ-Studio/pull/13)。
+確認コミット `7de2b43`: 隔離検証19件、Windows 562 passed / 1 skipped、CI内の検証用exeも成功。
+起動から終了まで機器import試行0・ロード済み0を記録。音声接続・実聴は行っていない。
+実測値、成果物、ビルド警告は [TEST_CHECKLIST.md](TEST_CHECKLIST.md) の12/06欄。
+使用・配布停止を継続。新しいexeは提供していない。
+12/04追記: 保存済みダンプをローカル解析し、USBXHCI→WDF要求管理での停止を確認。
+対象機器と根本原因は未特定。上記資料の「次の修正・検証条件」を引き継ぐ。
+
+**音質P0の経緯は [P0_AUDIO_2026-12-03.md](P0_AUDIO_2026-12-03.md)。**
+ユーザーから全出力共通の大量雑音報告があり、P0調査・修正を開始しました。
+以下のASIO API正常記録は音質保証ではありません。
+
+以下は2026-12-02時点の修復履歴。PR: https://github.com/coshimagame/MixCraft-DJ-Studio/pull/12
 
 ユーザーの願いは「MixAbleで本番のDJプレイを行い、フェーダーや5つのノブの
 動きごと保存して、Liveで失敗した場所を後から直す」こと。見た目の刷新より
 無音・ヘッドホン・操作データの欠落を優先した。USER_INTENT.mdの製品名、
 DDJ-RB中心の操作、液晶色、ノブ構成は維持している。
 
-## 引き継ぐブランチ
+## 12/02時点のブランチ（履歴）
 
 - `codex/audio-live-repair-20261130`
 - 土台: `muse/rekordbox-style-2` の `4782b6d`

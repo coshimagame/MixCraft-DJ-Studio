@@ -24,6 +24,7 @@ pytest.importorskip('PySide6')
 from PySide6.QtWidgets import QApplication, QLabel
 
 import app as appmod
+import i18n
 
 CJK = re.compile(r'[ぁ-んァ-ヶ一-龥]')
 
@@ -90,7 +91,7 @@ def test_window_starts_in_japanese(window):
     assert window.mix_toggle.text() == '開始'
     assert window.col_title.text() == 'タイトル / アーティスト'
     assert window.col_heads['status'].text() == '状態'
-    assert window.status.text() == '準備完了'
+    assert window.status.text() == i18n.tr('audio_disconnected', 'jp')
     # Pass 13: the decluttered displays are gone, not just reworded.
     # Pass 16: the mix timer's remaining readout joins them.
     for gone in ('mode_label', 'notice_label', 'setlist_summary',
@@ -115,7 +116,7 @@ def test_switch_to_english_relables_everything(window):
     assert window.mix_toggle.text() == 'START'
     assert window.col_title.text() == 'TITLE / ARTIST'
     assert window.col_heads['status'].text() == 'STATUS'
-    assert window.status.text() == 'Ready'
+    assert window.status.text() == i18n.tr('audio_disconnected', 'en')
     assert _badge_texts(window) == ['PLAYED', 'NOW', 'NEXT']
     assert window.devices.itemText(0) == 'AUTOMATIC'
     assert window.duration.itemText(0) == '8 SECONDS'
