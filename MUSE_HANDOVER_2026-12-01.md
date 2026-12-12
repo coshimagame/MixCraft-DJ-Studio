@@ -1,5 +1,11 @@
 # MUSE引き継ぎ — MixAble 音声 / Live修復
 
+12/12の最新依頼: [MUSEへの調査・改善プロンプト](MUSE_INVESTIGATION_REQUEST_2026-12-12.md)。
+[実機確認計画・音質とDDJ応答性の判定案](HARDWARE_VALIDATION_PLAN_2026-12-12.md) を追加。
+保存済みダンプ/配布物のハッシュ一致を再確認。0x139の根本原因は未特定。
+MIDIの40ms GUI処理、PLAY連打の条件、CUE release、ジョグ方式を静的確認した。
+製品コード・既存テストは今回変更していない。実機実行は計画への明示承認後、配布停止とDraftを維持。
+
 12/08の最新変更: [出力SRCのCPU・一時メモリ削減](OUTPUT_SRC_2026-12-08.md)。
 `d3fe31f`: 648 passed / 1 skipped、起動分離19件、検証用exeのCI起動・終了成功。
 256frames/4chの変換平均時間61%減。録音用PCM・操作イベントは保持。実機再開・配布は保留。
