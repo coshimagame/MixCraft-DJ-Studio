@@ -27,8 +27,11 @@ def test_translate_transport_and_monitor():
     assert translate('note', 1, 11, 127) == ('play', 1)
     assert translate('note', 0, 12, 127) == ('cue', 0)
     assert translate('note', 1, 84, 127) == ('monitor', 1)
-    # Note-off (velocity 0) never fires.
+    # Note-off (velocity 0) never fires a press. The CUE
+    # release alone is translated (plumbing, counted, no
+    # audible behaviour — 2026-12-12 operability work).
     assert translate('note', 0, 11, 0) is None
+    assert translate('note', 0, 12, 0) == ('cue_release', 0)
 
 
 def test_translate_pads_mirror_the_six_app_pads():
@@ -201,6 +204,10 @@ def test_hardware_knob_moves_the_widget_and_journals(rig):
     window.journal.history.clear()
     backend.inject(('cc', 0, 4, 127))     # TRIM -> GAIN full
     ctl.poll(now=100.1)
+    # 2026-12-12: performance gestures dispatch straight to the
+    # engine; the widget reflects the move on the next tick's
+    # engine-state sync instead of being driven directly.
+    window.tick()
     assert window.decks[0].controls['gain'].value() == 100
     actions = _journal_actions(window)
     assert ('gain', 0) in actions

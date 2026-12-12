@@ -905,6 +905,32 @@ class Engine:
         while not self.commands.empty():
             action, index, value = self.commands.get()
             d = self.decks[index] if index is not None else None
+            # Toggle-shaped commands resolve against the state at
+            # APPLICATION time, in queue order — never against a
+            # snapshot taken when the gesture was queued. The old
+            # PLAY button computed `not decks[i]['playing']` at
+            # click time, so two presses landing before the next
+            # audio block both queued the same absolute value and
+            # the second press vanished (Codex's 2026-12-12
+            # finding). Resolving here makes rapid presses toggle
+            # once per press, for mouse and DDJ-RB alike. The
+            # journal still records the resolved absolute action
+            # ('play' / 'quantize' / 'sync' / 'auto_sync' with a
+            # bool), so performance replay and the Live export
+            # see exactly the event shapes they always have.
+            if action == 'play_toggle' and d is not None:
+                action, value = 'play', not d['playing']
+            elif action == 'quantize_toggle' and d is not None:
+                action, value = 'quantize', not d['quantize']
+            elif action == 'sync_pad' and d is not None:
+                # Pass 35 modal semantics, decided at application
+                # time: AUTO SYNC on -> the press is the mode's
+                # off-switch; off -> the press toggles this deck's
+                # manual sync engage/disengage.
+                if self.auto_sync:
+                    action, index, value, d = 'auto_sync', None, False, None
+                else:
+                    action, value = 'sync', not d['sync']
             # Pass 26: side-effect journal events a handler mints
             # (sync_align positions, per-deck tempo events of a
             # master SET BPM move). They are emitted right after

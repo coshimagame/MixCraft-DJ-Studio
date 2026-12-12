@@ -11,12 +11,22 @@ exe had no MIDI layer at all). This module is that layer:
   numbers encoded in midi_map.DDJ_RB and verified on hardware
   through the Live Remote Script (PLAY/CUE notes, pad channels,
   headphone CUE note 84, BROWSE CC 64 / note 65).
-- Execution: the controller performs every gesture on the SAME
-  widgets the mouse drives (button .click(), knob/slider
-  .setValue()), so a hardware gesture takes the identical command
-  path into the engine and lands in the performance journal
-  exactly like an on-screen one. Nothing bypasses the journal —
-  that capture is the product's core promise.
+- Execution: two lanes (2026-12-12 operability work). Until
+  then every gesture waited for the window's 40 ms GUI tick,
+  which dispatched it onto the same widgets the mouse drives —
+  up to a full tick of dead time between the DDJ-RB and the
+  sound, on top of the audio block. Now PERFORMANCE gestures
+  (PLAY / CUE / pads / jog / knobs / faders / cross / master /
+  TEMPO) are translated on the MIDI receive thread straight
+  into engine commands — the identical actions and journal
+  events the widget path minted, applied at the next audio
+  block — while GUI gestures (monitor toggle, BROWSE cursor,
+  LOAD, CUE release bookkeeping) still queue for the tick,
+  because they touch Qt widgets and window state. The widgets
+  reflect hardware moves from engine state on the tick
+  (Window.tick sync), so the screen still follows the hands.
+  Nothing bypasses the journal — that capture is the product's
+  core promise, and the journal event shapes are unchanged.
 - Connection: explicitly connect to ports whose name contains
   'DDJ-RB'; Window.tick never initializes or retries the backend.
   the matching OUT port carries the PLAY / monitor LEDs. Any MIDI
@@ -76,6 +86,28 @@ DETENT = range(60, 69)       # centre band of the 0..127 fader travel
 PAD_ACTIONS = ('cue_set', 'cue', 'hot1', 'hot1_set', 'quantize', 'sync')
 _KNOB_CC = {7: 'eq_high', 11: 'eq_mid', 15: 'eq_low'}
 
+# Intent kinds that must run on the GUI thread (Qt widgets /
+# window state). Everything else is a performance gesture and
+# goes straight to the engine command queue on receipt.
+GUI_KINDS = frozenset(('monitor', 'browse', 'load_row', 'cue_release'))
+
+
+def centre_value(value):
+    """7-bit MIDI -> 0..1 for centre-detent knobs (GAIN / EQ /
+    FILTER), piecewise linear so the detent (64) is EXACTLY 0.5
+    and both ends are exact. The old widget path quantised to
+    101 steps (round(v*100/127)); this keeps all 128 steps at
+    ~0.0078 spacing while preserving the neutral point the
+    widget path happened to land on."""
+    if value < 64:
+        return 0.5 * value / 64.0
+    return 0.5 + 0.5 * (value - 64) / 63.0
+
+
+def linear_value(value):
+    """7-bit MIDI -> 0..1 for faders (channel / cross / master)."""
+    return value / 127.0
+
 
 def translate(kind, channel, number, value):
     """One normalized MIDI message -> one intent tuple, or None.
@@ -86,6 +118,16 @@ def translate(kind, channel, number, value):
     """
     if kind == 'note':
         if value == 0:
+            # Note-off plumbing (2026-12-12): the CUE button's
+            # release is the one release with a plausible future
+            # meaning (rekordbox hold-to-preview), so it is
+            # translated and counted instead of discarded. It
+            # changes NO audible behaviour today — adopting
+            # hold-preview would change the pass-41 CUE spec
+            # (return-and-stop on press) and is a user decision,
+            # documented in MUSE_FINDINGS_2026-12-12.md.
+            if number == 12 and channel in (0, 1):
+                return ('cue_release', channel)
             return None
         if number == 11 and channel in (0, 1):
             return ('play', channel)
@@ -240,15 +282,24 @@ class MidiController:
         # invalidates the baseline; see _tempo_fader).
         self._fader_base = [None, None]
         self._fader_last = [None, None]
+        # CUE-release plumbing counters (see translate): proof
+        # the release reaches us, ready for a future hold-preview
+        # decision. No audible behaviour hangs off these today.
+        self.cue_releases = [0, 0]
+        self._last_cue_release = [None, None]
 
     # -- connection -------------------------------------------------
     def poll(self, now=None):
-        """Service an existing connection only. No import, scan or retry."""
+        """Drain the GUI lane and sync LEDs. Performance gestures
+        no longer wait for this — they dispatch on receipt (see
+        route). No import, scan or retry happens here."""
         if self._closed or not self.connected:
             return
         try:
             while self._queue:
-                self.dispatch(self._queue.popleft())
+                generation, intent = self._queue.popleft()
+                if generation == self._generation:
+                    self._dispatch_gui(intent)
             if self.connected:
                 self._sync_leds()
         except Exception:
@@ -295,8 +346,13 @@ class MidiController:
             return
         generation = self._generation
         def receive(message):
+            # Runs on the backend's MIDI thread. Performance
+            # gestures dispatch from here straight into the
+            # engine command queue (thread-safe); GUI gestures
+            # queue for Window.tick. A stale generation (after
+            # disconnect/reconnect) drops everything.
             if not self._closed and generation == self._generation:
-                self._queue.append(message)
+                self.route(message, generation)
         self._in_port = self._call('midi.open_input',
             lambda: self.backend.open_input(name, receive),
             cleanup=lambda port: port.close(), port=name)
@@ -365,56 +421,101 @@ class MidiController:
                     pass
 
     # -- dispatch -----------------------------------------------------
+    # -- dispatch -----------------------------------------------------
     def dispatch(self, message):
-        """Execute one normalized message against the window.
-        Public so tests (and future input sources) can drive it
-        directly."""
+        """Route one normalized message. Public so tests (and
+        future input sources) can drive it directly; the backend
+        receive callback calls the same door."""
+        self.route(message)
+
+    def route(self, message, generation=None):
+        """Split one message into its lane. Performance gestures
+        execute NOW, on the caller's thread (the MIDI receive
+        thread in production): they only enqueue engine commands
+        (SimpleQueue, thread-safe) and read plain window scalars,
+        never Qt widgets. GUI gestures queue for poll() on the
+        window's tick. Order within each lane is receive order;
+        the journal records engine application order, which is
+        command-queue order — performance gestures now land at
+        the next audio block instead of up to 40 ms later."""
         if getattr(self.window, '_diagnostic_busy', False):
+            return
+        # Re-check the connection generation at dispatch time:
+        # a message that passed receive()'s check just before a
+        # disconnect must not dispatch into the next connection
+        # (audit finding F6, 2026-12-12). GUI intents carry
+        # their generation into the queue for the same reason.
+        if generation is not None and generation != self._generation:
             return
         intent = translate(*message)
         if intent is None:
             return
+        if intent[0] in GUI_KINDS:
+            self._queue.append((self._generation, intent))
+        else:
+            self._dispatch_performance(intent)
+
+    # Pad number -> engine command (the six app pads, in order).
+    _PAD_COMMANDS = ('cue_set', 'cue_jump', 'hotcue_jump',
+                     'hotcue_set', 'quantize_toggle', 'sync_pad')
+
+    def _dispatch_performance(self, intent):
+        """One performance gesture -> engine command(s), with the
+        same actions/values the widget path produced (knob/fader
+        values are now full 7-bit resolution instead of the
+        widget's 101 steps — see centre_value). Toggle-shaped
+        gestures (PLAY, quantize pad, SYNC pad) send toggle
+        commands the engine resolves at application time, so
+        rapid presses each count once."""
         kind = intent[0]
-        window = self.window
-        engine = window.engine
+        engine = self.window.engine
         if kind == 'play':
-            window.decks[intent[1]].play.click()
+            engine.command('play_toggle', intent[1])
         elif kind == 'cue':
-            window.decks[intent[1]].pad_cue.click()
+            engine.command('cue_jump', intent[1])
         elif kind == 'pad':
-            deck = window.decks[intent[1]]
-            buttons = (deck.pad_cue_set, deck.pad_cue, deck.pad_hot1,
-                       deck.pad_hot1s, deck.quant, deck.sync)
-            buttons[intent[2] - 1].click()
+            _, deck, number = intent
+            action = self._PAD_COMMANDS[number - 1]
+            if action in ('hotcue_jump', 'hotcue_set'):
+                engine.command(action, deck, 1)
+            else:
+                engine.command(action, deck)
         elif kind == 'knob':
             _, deck, action, value = intent
-            window.decks[deck].controls[action].setValue(
-                round(value * 100 / 127))
+            if action == 'gain':
+                engine.command('gain', deck, centre_value(value) * 2.0)
+            else:
+                engine.command(action, deck, centre_value(value))
         elif kind == 'volume':
-            window.decks[intent[1]].volume.setValue(
-                round(intent[2] * 100 / 127))
+            engine.command('volume', intent[1], linear_value(intent[2]))
         elif kind == 'cross':
-            window.cross.setValue(round(intent[1] * 1000 / 127))
+            engine.command('cross', None, linear_value(intent[1]))
         elif kind == 'master':
-            window.master.setValue(round(intent[1] * 100 / 127))
+            engine.command('master', None, linear_value(intent[1]))
         elif kind == 'jog':
             _, deck, delta = intent
-            if engine.decks[deck]['track'] is not None:
-                # Pass 24 (user hardware report, 2026-11-27: 「スク
-                # ラッチ（なっじの方向逆）」): the v1 sign felt
-                # backwards at the platter, so the jog runs AGAINST
-                # the raw delta. translate() still decodes the wire
-                # value faithfully; the inversion lives here, in
-                # what the app does with it.
-                # Pass 28: forwarded as an engine 'jog' DELTA (see
-                # JOG_STEP_FRAMES) — the engine applies it to the
-                # live position, so a burst of messages accumulates
-                # instead of collapsing onto one stale position,
-                # and no quantize snap quantises the move to beats.
-                engine.command('jog', deck, -delta * JOG_STEP_FRAMES)
+            # Pass 24 (user hardware report, 2026-11-27: 「スク
+            # ラッチ（なっじの方向逆）」): the v1 sign felt
+            # backwards at the platter, so the jog runs AGAINST
+            # the raw delta. translate() still decodes the wire
+            # value faithfully; the inversion lives here, in
+            # what the app does with it.
+            # Pass 28: forwarded as an engine 'jog' DELTA (see
+            # JOG_STEP_FRAMES) — the engine applies it to the
+            # live position, so a burst of messages accumulates
+            # instead of collapsing onto one stale position,
+            # and no quantize snap quantises the move to beats.
+            # The engine itself ignores jogs on an empty deck, so
+            # no deck-state read is needed on this thread.
+            engine.command('jog', deck, -delta * JOG_STEP_FRAMES)
         elif kind == 'tempo':
             self._tempo_fader(intent[1], intent[2])
-        elif kind == 'monitor':
+
+    def _dispatch_gui(self, intent):
+        """One GUI-lane gesture, on the window's tick thread."""
+        kind = intent[0]
+        window = self.window
+        if kind == 'monitor':
             window.toggle_monitor(intent[1])
         elif kind == 'browse':
             # Pass 32: the knob walks the set-list cursor;
@@ -424,6 +525,12 @@ class MidiController:
             # Pass 32: LOAD 1/2 load the cursor row onto the
             # named deck (rekordbox's left/right LOAD).
             window.load_cursor_row(intent[1])
+        elif kind == 'cue_release':
+            # Plumbing only (see translate): counted, timestamped,
+            # no audible behaviour until the user decides on
+            # rekordbox-style hold-preview.
+            self.cue_releases[intent[1]] += 1
+            self._last_cue_release[intent[1]] = time.monotonic()
 
     def _tempo_fader(self, deck, value):
         """TEMPO fader -> master SET BPM, via the window's own
