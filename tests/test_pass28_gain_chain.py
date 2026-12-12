@@ -98,8 +98,8 @@ def window():
 
 @qt_only
 def test_widget_defaults_match_the_engine(window):
-    # Channel faders and the MASTER knob open at 100 (= 1.0),
+    # Channel faders and the MASTER knob open at 127 (= 1.0),
     # the same unity the engine starts from.
     for deck in window.decks:
-        assert deck.volume.value() == 100
-    assert window.master.value() == 100
+        assert deck.volume.value() == 127
+    assert window.master.value() == 127

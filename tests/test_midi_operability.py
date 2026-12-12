@@ -187,16 +187,23 @@ def test_stale_generation_messages_never_dispatch(rig):
     assert drain(window) == []
 
 
-def test_cue_release_counted_no_journal_no_state_change(rig):
+def test_cue_release_ends_hold_preview_without_poll(rig):
+    # 2026-12-13 user-approved hold-preview: press on a stopped
+    # deck previews from the cue, release returns and stops.
+    # Both dispatch on receipt (performance lane, no poll()).
     window, backend, ctl = rig
     load_both(window)
     backend.inject(('note', 0, 12, 127))    # CUE press
+    window.engine.apply_pending()
+    assert window.engine.decks[0]['playing'] is True
+    assert window.engine.decks[0]['cue_preview'] is True
     backend.inject(('note', 0, 12, 0))      # CUE release
-    ctl.poll()
     window.engine.apply_pending()
     assert ctl.cue_releases == [1, 0]
+    assert window.engine.decks[0]['playing'] is False
+    assert window.engine.decks[0]['cue_preview'] is False
     actions = [e['action'] for e in drain(window)]
-    assert actions == ['cue_jump']          # release journals nothing
+    assert actions == ['cue_preview_start', 'cue_preview_end']
 
 
 # ------------------------------------------------------------------

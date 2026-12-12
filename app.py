@@ -74,7 +74,7 @@ from engine import (Engine, Journal, RATE, GRID_CONFIDENT,
                     window_columns)
 from audio_config import (OutputInventory, diagnose_ladder, plan_auto, rb_name_match,
                           resolve_output)
-from midi_input import MidiController
+from midi_input import MidiController, centre_value
 from device_journal import DeviceCleanupError, DeviceJournal
 from audio_diagnostics import AudioTelemetry, DeviceCallback, StereoFIFO
 import als_import
@@ -963,6 +963,15 @@ class LcdWindow(QFrame):
         _paint_lcd_overlay(QPainter(self), self.rect())
 
 
+def _centre_widget_value(fraction):
+    """Inverse of midi_input.centre_value for 0..127 widgets:
+    fraction 0.5 is widget value 64 exactly (the detent)."""
+    fraction = max(0.0, min(1.0, float(fraction)))
+    if fraction <= 0.5:
+        return int(round(fraction * 128))
+    return 64 + int(round((fraction - 0.5) * 126))
+
+
 class Knob(QWidget):
     """Rotary mixer knob (user direction, 2026-11-26: the EQ / GAIN /
     FILTER parameters read far better as knobs like a normal DJ mixer
@@ -976,7 +985,7 @@ class Knob(QWidget):
     arc runs from minimum."""
     valueChanged = Signal(int)
     SWEEP = 135.0    # pointer travel: ±135° from top (270° total)
-    DETENT = 3       # ±value units around centre that snap (bipolar)
+    DETENT = 2       # ±value units around centre that snap (127-step range)
     DIAMETER = 34    # pass 9: compact cells for the mixer block
     # Pass 18 geometry (user direction, 2026-11-27: 「ノブの周りの
     # 円が切れてるのきになるな」): the paint reach around the knob
@@ -993,11 +1002,12 @@ class Knob(QWidget):
     HEIGHT = 64
     CENTRE_Y = 30
 
-    def __init__(self, label, color, bipolar=True):
+    def __init__(self, label, color, bipolar=True, centre_detent=None):
         super().__init__()
         self.label = label
         self.color = QColor(color)
         self.bipolar = bipolar
+        self.centre_detent = bipolar if centre_detent is None else centre_detent
         self._min, self._max, self._value = 0, 100, 0
         self._drag_start = None
         self.setFixedSize(self.WIDTH, self.HEIGHT)
@@ -1026,8 +1036,19 @@ class Knob(QWidget):
 
     def _fraction(self):
         span = self._max - self._min
-        return (self._value - self._min) / span if span else 0.0
+        if not span:
+            return 0.0
+        if self.centre_detent:
+            centre = self._centre()
+            if self._value <= centre:
+                return 0.5 * (self._value - self._min) / (centre - self._min)
+            return 0.5 + 0.5 * (self._value - centre) / (self._max - centre)
+        return (self._value - self._min) / span
     def _centre(self):
+        # 0..127 centre-detent controls detent at 64 (matching the
+        # DDJ-RB 7-bit centre), not the arithmetic 63.5.
+        if self.centre_detent and self._min == 0 and self._max == 127:
+            return 64
         return (self._min + self._max) / 2
     def _angle(self, fraction):
         """Pointer angle in degrees, clockwise from 12 o'clock."""
@@ -1037,7 +1058,7 @@ class Knob(QWidget):
         a = math.radians(angle_deg)
         return cx + radius * math.sin(a), cy - radius * math.cos(a)
     def _snapped(self, value):
-        if self.bipolar and abs(value - self._centre()) <= self.DETENT:
+        if self.centre_detent and abs(value - self._centre()) <= self.DETENT:
             return self._centre()
         return value
 
@@ -1683,11 +1704,11 @@ class Deck(QFrame):
         fader_box.addWidget(self.volume_label)
         self.volume = QSlider(Qt.Orientation.Vertical)
         self.volume.setStyleSheet(fader_qss)
-        self.volume.setRange(0, 100)
-        self.volume.setValue(100)   # pass 28: unity start (was 80)
+        self.volume.setRange(0, 127)
+        self.volume.setValue(127)   # unity; 127 steps match DDJ-RB 7-bit
         self.volume.setFixedWidth(84)
         self.volume.setFixedHeight(240)
-        self.volume.valueChanged.connect(lambda v: window.engine.command('volume', index, v/100))
+        self.volume.valueChanged.connect(lambda v: window.engine.command('volume', index, v/127))
         fader_box.addWidget(self.volume)
         self.knob_box = QWidget()
         knob_column = QVBoxLayout(self.knob_box)
@@ -1712,19 +1733,22 @@ class Deck(QFrame):
             knob = Knob(label,
                         COLOR_KNOB_ACCENT if action in ('gain', 'filter')
                         else COLOR_TEXT_SUB,
-                        bipolar=(action != 'gain'))
-            knob.setRange(0, 100); knob.setValue(default)
+                        bipolar=(action != 'gain'),
+                        centre_detent=True)
+            knob.setRange(0, 127); knob.setValue(64)
             if action == 'gain':
-                knob.valueChanged.connect(lambda v, i=index: window.engine.command('gain', i, v/50))
+                knob.valueChanged.connect(lambda v, i=index: window.engine.command('gain', i, centre_value(v) * 2.0))
             else:
-                knob.valueChanged.connect(lambda v, a=action, i=index: window.engine.command(a, i, v/100))
+                knob.valueChanged.connect(lambda v, a=action, i=index: window.engine.command(a, i, centre_value(v)))
             self.controls[action] = knob
             knob_column.addWidget(knob)
         # Performance pads (pass 9): one row of six under the
         # waveform, aligned with the strip grid's wave column. Same
         # six buttons, same wiring as the old 3x2 grid.
         cue_set = QPushButton('Cue Set'); cue_set.clicked.connect(lambda: window.engine.command('cue_set', index))
-        cue_jump = QPushButton('Cue'); cue_jump.clicked.connect(lambda: window.engine.command('cue_jump', index))
+        cue_jump = QPushButton('Cue')
+        cue_jump.pressed.connect(lambda: window.engine.command('cue_press', index))
+        cue_jump.released.connect(lambda: window.engine.command('cue_release', index))
         hot1 = QPushButton('Hot 1'); hot1.clicked.connect(lambda: window.engine.command('hotcue_jump', index, 1))
         hot1s = QPushButton('Hot1 Set'); hot1s.clicked.connect(lambda: window.engine.command('hotcue_set', index, 1))
         # Kept as attributes so the Window's language registry
@@ -2372,9 +2396,9 @@ class Window(QMainWindow):
         # the muted-amber accent (like GAIN / FILTER) — it belongs
         # to neither deck, the accent marks it as a master control.
         self.master = Knob('MASTER', COLOR_KNOB_ACCENT, bipolar=False)
-        self.master.setRange(0, 100)
-        self.master.setValue(100)
-        self.master.valueChanged.connect(lambda v: self.engine.command('master', value=v/100))
+        self.master.setRange(0, 127)
+        self.master.setValue(127)
+        self.master.valueChanged.connect(lambda v: self.engine.command('master', value=v/127))
         mix_top.addWidget(self.master)
         mix_top.addStretch()
         mix_top.addSpacing(54)   # balance the MIXER caption's width
@@ -2439,6 +2463,15 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
         self.midi = MidiController(self, journal=self.device_journal)
+        # LED following (2026-12-13): a dedicated 5 ms timer so
+        # PLAY/CUE/monitor LEDs track state promptly instead of
+        # waiting for the 40 ms GUI tick. It only reads engine
+        # state and sends on change; with no MIDI output port it
+        # returns immediately and never imports/connects a
+        # backend (startup isolation is unchanged).
+        self.led_timer = QTimer(self)
+        self.led_timer.timeout.connect(self.midi.sync_leds)
+        self.led_timer.start(5)
     # ------------------------------------------------------------------
     # Language registry (pass 10): every static label registers an
     # apply_fn(lang) here once; set_language() replays the registry
@@ -4414,23 +4447,23 @@ class Window(QMainWindow):
         dial follows set_bpm_now the same way (TEMPO fader
         moves arrive on the MIDI thread)."""
         for widget, d in zip(self.decks, self.engine.decks):
-            targets = {'gain': d['gain'] * 50,
-                       'eq_high': d['eq_high'] * 50,
-                       'eq_mid': d['eq_mid'] * 50,
-                       'eq_low': d['eq_low'] * 50,
-                       'filter': d['filter'] * 100}
+            targets = {'gain': _centre_widget_value(d['gain'] / 2.0),
+                       'eq_high': _centre_widget_value(d['eq_high'] / 2.0),
+                       'eq_mid': _centre_widget_value(d['eq_mid'] / 2.0),
+                       'eq_low': _centre_widget_value(d['eq_low'] / 2.0),
+                       'filter': _centre_widget_value(d['filter'])}
             for action, knob in widget.controls.items():
                 if knob._drag_start is None:
                     knob.blockSignals(True)
-                    knob.setValue(round(targets[action]))
+                    knob.setValue(targets[action])
                     knob.blockSignals(False)
             if not widget.volume.isSliderDown():
                 widget.volume.blockSignals(True)
-                widget.volume.setValue(round(d['volume'] * 100))
+                widget.volume.setValue(round(d['volume'] * 127))
                 widget.volume.blockSignals(False)
         if self.master._drag_start is None:
             self.master.blockSignals(True)
-            self.master.setValue(round(self.engine.master * 100))
+            self.master.setValue(round(self.engine.master * 127))
             self.master.blockSignals(False)
         if self.engine.preview is None and not self.cross.isSliderDown():
             self.cross.blockSignals(True)
@@ -4474,6 +4507,8 @@ class Window(QMainWindow):
             return
         self._closing = True
         self.timer.stop()
+        if getattr(self, 'led_timer', None) is not None:
+            self.led_timer.stop()
         if self.audio_diagnostic_dialog is not None:
             self.audio_diagnostic_dialog.close()
         self.midi.close()
