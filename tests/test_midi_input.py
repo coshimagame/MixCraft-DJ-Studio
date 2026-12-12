@@ -58,8 +58,8 @@ def test_translate_continuous_controls():
 
 
 def test_translate_jog_is_relative():
-    assert translate('cc', 0, 34, 3) == ('jog', 0, 3)
-    assert translate('cc', 1, 33, 125) == ('jog', 1, -3)
+    assert translate('cc', 0, 34, 3) == ('jog_top', 0, 3)
+    assert translate('cc', 1, 33, 125) == ('jog_side', 1, -3)
     assert translate('cc', 0, 34, 0) is None
 
 
@@ -78,10 +78,15 @@ def test_led_states():
     states = led_states([True, False], 1)
     assert (0, 11, True) in states
     assert (1, 11, False) in states
+    assert (0, 12, False) in states
+    assert (1, 12, False) in states
     assert (0, 84, False) in states
     assert (1, 84, True) in states
     assert led_states([False, False], None) == [
-        (0, 11, False), (0, 84, False), (1, 11, False), (1, 84, False)]
+        (0, 11, False), (0, 12, False), (0, 84, False),
+        (1, 11, False), (1, 12, False), (1, 84, False)]
+    assert (0, 12, True) in led_states(
+        [True, False], None, [True, False])
 
 
 # ------------------------------------------------------------------
@@ -208,7 +213,7 @@ def test_hardware_knob_moves_the_widget_and_journals(rig):
     # engine; the widget reflects the move on the next tick's
     # engine-state sync instead of being driven directly.
     window.tick()
-    assert window.decks[0].controls['gain'].value() == 100
+    assert window.decks[0].controls['gain'].value() == 127
     actions = _journal_actions(window)
     assert ('gain', 0) in actions
     gain_events = [e for e in window.journal.history
@@ -308,11 +313,14 @@ def test_jog_seeks_the_loaded_deck(rig):
     assert jogs and jogs[-1]['value'] == -10 * (48000 // 1000)
     assert window.engine.decks[0]['position'] == \
         48000 * 5 - 10 * (48000 // 1000)
+    # 2026-12-13 jog split: CC33 is the SIDE ring. Stopped, it
+    # fine-moves position by the same 1 ms/tick, but journals as
+    # a 'nudge' tick count (playing, it bends rate instead).
     backend.inject(('cc', 0, 33, 118))    # -10 ticks (raw 118 = -10)
     ctl.poll(now=100.2)
     _journal_actions(window)
-    jogs = [e for e in window.journal.history
-            if e['action'] == 'jog' and e['deck'] == 0]
-    assert jogs[-1]['value'] == 10 * (48000 // 1000)
+    nudges = [e for e in window.journal.history
+              if e['action'] == 'nudge' and e['deck'] == 0]
+    assert nudges[-1]['value'] == 10
     assert window.engine.decks[0]['position'] == 48000 * 5
     window.engine.command('load', 0, stub)  # leave deck as found-ish

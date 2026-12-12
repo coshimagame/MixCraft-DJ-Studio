@@ -89,7 +89,7 @@ _KNOB_CC = {7: 'eq_high', 11: 'eq_mid', 15: 'eq_low'}
 # Intent kinds that must run on the GUI thread (Qt widgets /
 # window state). Everything else is a performance gesture and
 # goes straight to the engine command queue on receipt.
-GUI_KINDS = frozenset(('monitor', 'browse', 'load_row', 'cue_release'))
+GUI_KINDS = frozenset(('monitor', 'browse', 'load_row'))
 
 
 def centre_value(value):
@@ -118,14 +118,10 @@ def translate(kind, channel, number, value):
     """
     if kind == 'note':
         if value == 0:
-            # Note-off plumbing (2026-12-12): the CUE button's
-            # release is the one release with a plausible future
-            # meaning (rekordbox hold-to-preview), so it is
-            # translated and counted instead of discarded. It
-            # changes NO audible behaviour today — adopting
-            # hold-preview would change the pass-41 CUE spec
-            # (return-and-stop on press) and is a user decision,
-            # documented in MUSE_FINDINGS_2026-12-12.md.
+            # CUE release (user-approved 2026-12-13): ends a
+            # hold-preview started by the press. It is a
+            # performance gesture and dispatches on receipt,
+            # like the press — never via the 40 ms GUI tick.
             if number == 12 and channel in (0, 1):
                 return ('cue_release', channel)
             return None
@@ -158,8 +154,13 @@ def translate(kind, channel, number, value):
             if number in _KNOB_CC:
                 return ('knob', channel, _KNOB_CC[number], value)
             if number in (33, 34):
+                # 2026-12-13 jog split (official DDJ-RB numbers):
+                # CC34 = platter TOP (scratch / position),
+                # CC33 = jog SIDE (true nudge rate bend while
+                # playing; fine position move while stopped).
                 delta = value if value < 64 else value - 128
-                return ('jog', channel, delta) if delta else None
+                kind = 'jog_top' if number == 34 else 'jog_side'
+                return (kind, channel, delta) if delta else None
             if (channel, number) in ((0, 0), (1, 5)):
                 return ('tempo', channel, value)
             return None
@@ -176,21 +177,23 @@ def translate(kind, channel, number, value):
     return None
 
 
-def led_states(playing, monitored):
+def led_states(playing, monitored, cue_states=None):
     """(channel, note, on) for every LED the app drives: PLAY
-    (note 11, deck channel) follows the deck's playing state; the
-    headphone CUE button (note 84, deck channel) follows the
-    app's monitor state for ITS deck. Pass 28: monitor is
-    per-deck (both may be on), so `monitored` is the set of
-    monitored deck indexes — a lone deck index or None (the
-    pre-pass-28 shape) is still accepted."""
+    (note 11) follows playing; CUE (note 12) is lit while the
+    deck is cue-previewing or parked stopped exactly on its cue
+    point; the headphone CUE button (note 84) follows the app's
+    per-deck monitor state. `monitored` is the set of monitored
+    deck indexes (a lone index or None is still accepted)."""
     if monitored is None:
         monitored = ()
     elif isinstance(monitored, int):
         monitored = (monitored,)
+    if cue_states is None:
+        cue_states = (False, False)
     out = []
     for deck in (0, 1):
         out.append((deck, 11, bool(playing[deck])))
+        out.append((deck, 12, bool(cue_states[deck])))
         out.append((deck, 84, deck in monitored))
     return out
 
@@ -282,9 +285,8 @@ class MidiController:
         # invalidates the baseline; see _tempo_fader).
         self._fader_base = [None, None]
         self._fader_last = [None, None]
-        # CUE-release plumbing counters (see translate): proof
-        # the release reaches us, ready for a future hold-preview
-        # decision. No audible behaviour hangs off these today.
+        # CUE-release counters (diagnostic bookkeeping; the
+        # release itself dispatches to the engine on receipt).
         self.cue_releases = [0, 0]
         self._last_cue_release = [None, None]
 
@@ -301,7 +303,7 @@ class MidiController:
                 if generation == self._generation:
                     self._dispatch_gui(intent)
             if self.connected:
-                self._sync_leds()
+                self.sync_leds()
         except Exception:
             pass  # MIDI must never break the tick / the show
 
@@ -400,7 +402,7 @@ class MidiController:
         self.disconnect()
 
     # -- LEDs ---------------------------------------------------------
-    def _sync_leds(self):
+    def sync_leds(self):
         if self._out_port is None:
             return
         decks = self.window.engine.decks
@@ -409,7 +411,13 @@ class MidiController:
         monitored = getattr(self.window, 'monitor_decks', None)
         if monitored is None:
             monitored = getattr(self.window, 'monitor_deck', None)
-        states = led_states([d['playing'] for d in decks], monitored)
+        cue_states = [
+            bool(d.get('cue_preview')) or (
+                not d['playing'] and d.get('track') is not None
+                and d.get('position') == d.get('cue'))
+            for d in decks]
+        states = led_states([d['playing'] for d in decks], monitored,
+                            cue_states)
         for channel, note, on in states:
             key = (channel, note)
             if self._led_cache.get(key) != on:
@@ -472,7 +480,7 @@ class MidiController:
         if kind == 'play':
             engine.command('play_toggle', intent[1])
         elif kind == 'cue':
-            engine.command('cue_jump', intent[1])
+            engine.command('cue_press', intent[1])
         elif kind == 'pad':
             _, deck, number = intent
             action = self._PAD_COMMANDS[number - 1]
@@ -492,7 +500,7 @@ class MidiController:
             engine.command('cross', None, linear_value(intent[1]))
         elif kind == 'master':
             engine.command('master', None, linear_value(intent[1]))
-        elif kind == 'jog':
+        elif kind in ('jog_top', 'jog_side'):
             _, deck, delta = intent
             # Pass 24 (user hardware report, 2026-11-27: 「スク
             # ラッチ（なっじの方向逆）」): the v1 sign felt
@@ -506,8 +514,18 @@ class MidiController:
             # instead of collapsing onto one stale position,
             # and no quantize snap quantises the move to beats.
             # The engine itself ignores jogs on an empty deck, so
-            # no deck-state read is needed on this thread.
-            engine.command('jog', deck, -delta * JOG_STEP_FRAMES)
+            # no deck-state read is needed on this thread. TOP
+            # keeps the established position-delta form; SIDE
+            # sends signed ticks to the engine's nudge bend
+            # (same inverted sign convention).
+            if kind == 'jog_top':
+                engine.command('jog', deck, -delta * JOG_STEP_FRAMES)
+            else:
+                engine.command('nudge', deck, -delta)
+        elif kind == 'cue_release':
+            self.cue_releases[intent[1]] += 1
+            self._last_cue_release[intent[1]] = time.monotonic()
+            engine.command('cue_release', intent[1])
         elif kind == 'tempo':
             self._tempo_fader(intent[1], intent[2])
 
@@ -525,12 +543,6 @@ class MidiController:
             # Pass 32: LOAD 1/2 load the cursor row onto the
             # named deck (rekordbox's left/right LOAD).
             window.load_cursor_row(intent[1])
-        elif kind == 'cue_release':
-            # Plumbing only (see translate): counted, timestamped,
-            # no audible behaviour until the user decides on
-            # rekordbox-style hold-preview.
-            self.cue_releases[intent[1]] += 1
-            self._last_cue_release[intent[1]] = time.monotonic()
 
     def _tempo_fader(self, deck, value):
         """TEMPO fader -> master SET BPM, via the window's own

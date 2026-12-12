@@ -47,13 +47,14 @@ def test_all_five_knobs_present_with_final_captions(window):
 
 
 def test_knobs_still_drive_the_engine(window):
-    # Turning every knob lands in the engine state (gain: v/50;
-    # EQ bands: v/100 mapped to 0..2 by the engine; filter: v/100).
-    cases = [('gain', 40, 'gain', 0.8),
-             ('eq_high', 40, 'eq_high', 0.8),
-             ('eq_mid', 60, 'eq_mid', 1.2),
-             ('eq_low', 30, 'eq_low', 0.6),
-             ('filter', 35, 'filter', 0.35)]
+    # Turning every knob lands in the engine state. 2026-12-13:
+    # widgets are 127-step with centre 64 = 0.5 exactly, so the
+    # applied value is centre_value(v) (x2 for gain/EQ bands).
+    cases = [('gain', 40, 'gain', 0.625),
+             ('eq_high', 40, 'eq_high', 0.625),
+             ('eq_mid', 60, 'eq_mid', 0.9375),
+             ('eq_low', 30, 'eq_low', 0.46875),
+             ('filter', 35, 'filter', 0.2734375)]
     for deck_index, deck in enumerate(window.decks):
         for knob_key, value, state_key, expected in cases:
             deck.controls[knob_key].setValue(value)
@@ -62,5 +63,5 @@ def test_knobs_still_drive_the_engine(window):
             assert actual == pytest.approx(expected), \
                 (deck_index, knob_key, actual)
         for knob_key, value, state_key, expected in cases:
-            deck.controls[knob_key].setValue(50)
+            deck.controls[knob_key].setValue(64)
         window.engine.render(8)
