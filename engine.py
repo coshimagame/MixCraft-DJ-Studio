@@ -49,6 +49,17 @@ from audio_resampling import convert_audio
 
 RATE = 48000
 SMOOTH_FRAMES = 240  # 5 ms at 48 kHz
+# 2026-12-13 user-approved jog split: the DDJ-RB jog SIDE is a
+# true pitch/tempo nudge, not a position jump. Each signed tick
+# adds a small relative-rate impulse; the bend then decays
+# exponentially back to the deck's set rate. The constants are
+# shared with performance.py so journal replay integrates the
+# same curve the engine rendered (block-average rate in render,
+# exact integral in replay; both use this tau).
+NUDGE_BEND_PER_TICK = 0.0035
+NUDGE_BEND_MAX = 0.08
+NUDGE_TAU_SECONDS = 0.22
+NUDGE_TAU_FRAMES = NUDGE_TAU_SECONDS * RATE
 
 @dataclass
 class Track:
@@ -597,7 +608,8 @@ def _new_deck():
                 cue=0, hotcues={}, loop_start=None, loop_end=None, loop_active=False,
                 quantize=False, rate=1.0, sync=False, sync_mode=None,
                 sync_bar=None,
-                key_lock=True, _stretch=None,
+                key_lock=True, cue_preview=False, cue_held=False,
+                nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
 
 # Pass 26 (REAL SYNC): phase alignment constants. The lock corrects
@@ -727,7 +739,13 @@ class Engine:
                 / gs.beat_frames) % 1.0
         ph_m = ((other['position'] - _anchored_offset(other, gm))
                 / gm.beat_frames) % 1.0
-        err = (ph_m - ph_s) % 1.0
+        # A side-jog nudge (or top-jog scratch) while SYNC is on
+        # deliberately moves the deck's phase; sync_phase_offset
+        # records that performed offset so the phase lock holds
+        # the NEW phase instead of seeking the nudge back out.
+        # Re-engaging SYNC clears it and aligns to the master.
+        err = (ph_m + d.get('sync_phase_offset', 0.0) / gs.beat_frames
+               - ph_s) % 1.0
         if err > 0.5:
             err -= 1.0
         return err * gs.beat_frames
@@ -848,6 +866,8 @@ class Engine:
         d = self.decks[index]
         other = self.decks[1 - index]
         d['sync'] = True
+        d['nudge_bend'] = 0.0
+        d['sync_phase_offset'] = 0.0
         if journal_sync:
             extra_events.append(('sync', index, True))
         if d['track'] and other['track'] \
@@ -873,7 +893,9 @@ class Engine:
         if self.preview is not None:
             return
         for index, d in enumerate(self.decks):
-            if not (d['sync'] and d['playing']) or d['loop_active']:
+            if not (d['sync'] and d['playing']) or d['loop_active'] \
+                    or d.get('cue_preview') \
+                    or abs(d.get('nudge_bend', 0.0)) > 0.0005:
                 continue
             other = self.decks[1 - index]
             if not other['playing'] or not self._grids_trusted(d, other):
@@ -944,13 +966,33 @@ class Engine:
                 value = value.path
             elif action == 'play':
                 if d['track'] is not None:
-                    if d['position'] >= len(d['track'].audio): d['position'] = 0
-                    d['playing'] = bool(value)
-                    if value:
+                    if value and d.get('cue_preview'):
+                        # PLAY while CUE is held converts the
+                        # preview into ordinary playback from the
+                        # previewed position; releasing CUE after
+                        # this must not return/stop. This is a play
+                        # start for AUTO SYNC purposes.
+                        d['cue_preview'] = False
+                        d['cue_held'] = False
+                        if d['position'] >= len(d['track'].audio):
+                            d['position'] = 0
+                        d['playing'] = True
                         self._on_deck_start(index, extra_events)
+                    else:
+                        if d['position'] >= len(d['track'].audio): d['position'] = 0
+                        d['playing'] = bool(value)
+                        if not value:
+                            d['cue_preview'] = False
+                            d['cue_held'] = False
+                            d['nudge_bend'] = 0.0
+                        elif value:
+                            self._on_deck_start(index, extra_events)
             elif action == 'seek':
                 if d['track'] is not None:
                     d['position'] = self._snap(d, int(np.clip(value, 0, len(d['track'].audio))))
+                    d['cue_preview'] = False
+                    d['cue_held'] = False
+                    d['nudge_bend'] = 0.0
             elif action == 'jog':
                 # Pass 28 (user report 2026-11-28: 「タンテの解像度を
                 # もっとあげて」): the jog sends a signed DELTA in
@@ -968,9 +1010,35 @@ class Engine:
                 # (seek / cue_set keep their snap — those are
                 # deliberate jumps).
                 if d['track'] is not None:
+                    before = d['position']
                     d['position'] = float(np.clip(
                         d['position'] + float(value), 0,
                         len(d['track'].audio)))
+                    if d['sync'] and d['playing'] \
+                            and not d.get('cue_preview'):
+                        d['sync_phase_offset'] = d.get(
+                            'sync_phase_offset', 0.0) + \
+                            (d['position'] - before)
+            elif action == 'nudge':
+                # Jog SIDE (2026-12-13): while playing, signed
+                # ticks bend the rate temporarily (see constants
+                # at module top); position itself never jumps.
+                # While stopped there is no rate to bend, so the
+                # side ring fine-moves position like the top at
+                # the established 1 ms/tick. The journal keeps
+                # the signed tick count either way; replay knows
+                # the deck state and mirrors both branches.
+                if d['track'] is not None:
+                    ticks = float(value or 0)
+                    if d['playing']:
+                        d['nudge_bend'] = float(np.clip(
+                            d.get('nudge_bend', 0.0)
+                            + ticks * NUDGE_BEND_PER_TICK,
+                            -NUDGE_BEND_MAX, NUDGE_BEND_MAX))
+                    else:
+                        d['position'] = float(np.clip(
+                            d['position'] + ticks * (RATE // 1000), 0,
+                            len(d['track'].audio)))
             elif action == 'volume': d['volume'] = float(np.clip(value, 0, 1))
             elif action == 'gain': d['gain'] = float(np.clip(value, 0, 2))
             elif action in ('eq_low', 'eq_mid', 'eq_high'):
@@ -979,6 +1047,51 @@ class Engine:
             elif action == 'cross': self.cross = float(np.clip(value, 0, 1))
             elif action == 'master': self.master = float(np.clip(value, 0, 1))
             elif action == 'cue_set': d['cue'] = self._snap(d, d['position'])
+            elif action == 'cue_press':
+                # 2026-12-13 user-approved rekordbox CUE state
+                # table:
+                #   stopped + press  -> jump to cue, preview-play
+                #                       while held (cue_preview)
+                #   preview + press  -> idempotent (already held)
+                #   playing + press  -> return to cue and stop
+                #                       (pass-41 behaviour; the
+                #                       following release is a no-op)
+                #   preview + release-> return to cue and stop
+                #   preview + PLAY   -> ordinary playback; the
+                #                       later CUE release is a no-op
+                # Preview deliberately does NOT engage AUTO SYNC:
+                # it must sound from the cue point itself. The
+                # journal records cue_preview_start/end (with the
+                # cue position) so replay/export reproduce the
+                # previewed span; a playing press journals the
+                # established cue_jump instead.
+                if d['track'] is not None:
+                    if d.get('cue_preview'):
+                        action, value = 'cue_press', d['cue']
+                    elif d['playing']:
+                        d['position'] = d['cue']
+                        d['playing'] = False
+                        d['cue_held'] = False
+                        d['nudge_bend'] = 0.0
+                        action, value = 'cue_jump', None
+                    else:
+                        d['position'] = d['cue']
+                        d['playing'] = True
+                        d['cue_preview'] = True
+                        d['cue_held'] = True
+                        d['nudge_bend'] = 0.0
+                        action, value = 'cue_preview_start', d['cue']
+            elif action == 'cue_release':
+                if d['track'] is not None and d.get('cue_preview'):
+                    d['position'] = d['cue']
+                    d['playing'] = False
+                    d['cue_preview'] = False
+                    d['cue_held'] = False
+                    d['nudge_bend'] = 0.0
+                    action, value = 'cue_preview_end', d['cue']
+                else:
+                    d['cue_held'] = False
+                    value = d['cue'] if d['track'] is not None else None
             elif action == 'cue_jump':
                 if d['track'] is not None:
                     d['position'] = d['cue']
@@ -989,11 +1102,17 @@ class Engine:
                     # ready to fire again — it does not keep
                     # playing through the point.
                     d['playing'] = False
+                    d['cue_preview'] = False
+                    d['cue_held'] = False
+                    d['nudge_bend'] = 0.0
             elif action == 'hotcue_set':
                 if d['track'] is not None: d['hotcues'][int(value)] = self._snap(d, d['position'])
             elif action == 'hotcue_jump':
                 if int(value) in d['hotcues']:
-                    was_playing = d['playing']
+                    was_playing = d['playing'] and not d.get('cue_preview')
+                    d['cue_preview'] = False
+                    d['cue_held'] = False
+                    d['nudge_bend'] = 0.0
                     d['position'] = d['hotcues'][int(value)]
                     # Pass 41: a hot cue FIRES — rekordbox starts
                     # playback from the hot cue on the press,
@@ -1033,6 +1152,8 @@ class Engine:
                 else:
                     d['sync'] = False
                     d['rate'] = 1.0
+                    d['nudge_bend'] = 0.0
+                    d['sync_phase_offset'] = 0.0
                     d['sync_mode'] = None
                     d['sync_bar'] = None
             elif action == 'auto_sync':
@@ -1078,7 +1199,7 @@ class Engine:
                     self.preview = [0, duration, [{k: x[k] for k in ('position', 'playing', 'rate', 'sync', 'loop_active')} for x in self.decks], self.cross, target]
                     self.decks[source]['position'] = len(self.decks[source]['track'].audio)-duration
                     self.decks[target]['position'] = 0
-                    for x in self.decks: x.update(playing=True, rate=1.0, sync=False, loop_active=False)
+                    for x in self.decks: x.update(playing=True, rate=1.0, sync=False, loop_active=False, cue_preview=False, cue_held=False, nudge_bend=0.0)
             elif action == 'stop_preview': self._restore_preview()
             elif action in ('rec_start', 'rec_stop'):
                 # Pass 39: the master WAV recorder lives in the
@@ -1130,7 +1251,28 @@ class Engine:
             d['_hp_filter'].run(x)
         return x.astype('float32')
 
-    def _read_deck_stretched(self, d, frames):
+    def _effective_rate(self, d, frames):
+        """Set rate with the side-jog nudge bend applied for one
+        render block. The bend decays exponentially (tau =
+        NUDGE_TAU_FRAMES); the block uses the exact average bend
+        over the block, so position travel matches the integral
+        performance.py replays. The extra travel is accumulated
+        into sync_phase_offset (when SYNC is on) so the phase
+        lock afterwards holds the nudged phase."""
+        bend = d.get('nudge_bend', 0.0)
+        if not bend or frames <= 0:
+            return d['rate']
+        decay = math.exp(-frames / NUDGE_TAU_FRAMES)
+        avg_bend = bend * (NUDGE_TAU_FRAMES / frames) * (1.0 - decay)
+        d['nudge_bend'] = bend * decay
+        if abs(d['nudge_bend']) < 1e-6:
+            d['nudge_bend'] = 0.0
+        if d['sync'] and not d.get('cue_preview'):
+            d['sync_phase_offset'] = d.get('sync_phase_offset', 0.0) \
+                + d['rate'] * frames * avg_bend
+        return d['rate'] * (1.0 + avg_bend)
+
+    def _read_deck_stretched(self, d, frames, rate=None):
         """Pass 33: the key-locked read. The WSOLA stage renders
         `frames` output frames while the deck position advances by
         exactly frames * rate — the same accounting as the
@@ -1141,7 +1283,7 @@ class Engine:
         jog landing between blocks) resets the stage at the live
         position instead of smearing audio across the jump."""
         audio = d['track'].audio
-        rate = d['rate']
+        rate = d['rate'] if rate is None else rate
         loop = None
         if d['loop_active'] and d['loop_start'] is not None \
                 and d['loop_end'] is not None \
@@ -1165,16 +1307,24 @@ class Engine:
         st.expected = float(d['position'])
         return block
 
-    def _read_deck(self, d, frames):
+    def _read_deck(self, d, frames, rate=None):
         # P0: unity-rate playback must not visit WSOLA. Its correlation
         # search can choose a different offset even without a tempo change
         # (measured music null-test SNR ~22 dB). This also preserves the
         # first samples instead of fading them through the Hann window.
+        rate = d['rate'] if rate is None else rate
+        # KEY LOCK vs nudge (2026-12-13): WSOLA follows the SET
+        # rate. A bend-only deviation from unity stays on the
+        # resampler — switching into WSOLA at bend onset measured
+        # a 0.30 boundary step (path-switch click), far worse
+        # than the bend's own small pitch movement, which is
+        # what a vinyl-style nudge does anyway. With the set
+        # rate off unity the deck is already in WSOLA and the
+        # bend rides through it pitch-preserved.
         if d['key_lock'] and abs(d['rate'] - 1.0) > 1e-12:
-            return self._read_deck_stretched(d, frames)
+            return self._read_deck_stretched(d, frames, rate)
         d['_stretch'] = None
         audio = d['track'].audio
-        rate = d['rate']
         # A slice at integer unity position is already the exact PCM needed;
         # avoid indices, two gathers and float64 interpolation in every
         # hardware callback. Wrapped/fractional reads keep the general path.
@@ -1239,7 +1389,8 @@ class Engine:
             cur = self._deck_cur[di]
             for key in ('volume', 'gain', 'eq_low', 'eq_mid', 'eq_high', 'filter'):
                 cur[key + '_arr'] = _smooth(cur, key, d[key], frames)
-            block = self._read_deck(d, active_frames)
+            block = self._read_deck(d, active_frames,
+                                    self._effective_rate(d, active_frames))
             n = len(block)
             if n:
                 block = self._process_deck(d, cur, block, n)

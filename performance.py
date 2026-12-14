@@ -108,7 +108,8 @@ import math
 from bisect import bisect_right
 from pathlib import Path
 
-from engine import RATE
+from engine import (RATE, NUDGE_BEND_MAX, NUDGE_BEND_PER_TICK,
+                    NUDGE_TAU_FRAMES)
 
 # コマンド値域の初期値 (エンジンの _new_deck / Engine.__init__
 # と一致させること。再構成はこの状態からイベントを再生する)
@@ -155,7 +156,9 @@ def _new_state():
     return dict(track=None, duration=None, position=0.0, at=0.0,
                 playing=False, rate=1.0, cue=0.0, hotcues={},
                 loop_start=None, loop_end=None, loop_active=False,
-                key_lock=True,
+                key_lock=True, cue_preview=False, cue_held=False,
+                nudge_bend=0.0, bend_interval=False,
+                seg_cut=False, seg_cut_pos=None,
                 params=dict(PARAM_DEFAULTS))
 
 
@@ -200,6 +203,35 @@ class _Reconstructor:
             seg["end_offset_frames"] = float(
                 self.decks[i]["position"] if end_pos is None
                 else end_pos)
+            # Side-jog nudge: sample the exponential bend curve
+            # into warp points so Live's clip warp follows the
+            # performed timing (not just the segment's average
+            # rate). Samples stop at the next impulse / warp
+            # break / segment end, where an actual recorded
+            # position takes over.
+            impulses = seg.get("nudge_impulses") or []
+            if impulses:
+                points = list(seg.get("warp_frames") or [])
+                bounds = sorted([x["frame"] for x in impulses]
+                                + list(seg.get("warp_breaks") or []))
+                for imp in impulses:
+                    later = [b for b in bounds if b > imp["frame"]]
+                    bound = min(later + [seg["end_frame"]])
+                    for k in (0.5, 1.0, 2.0, 4.0):
+                        dt = k * NUDGE_TAU_FRAMES
+                        at = imp["frame"] + dt
+                        if at >= bound or at >= seg["end_frame"]:
+                            continue
+                        pos = imp["position"] + imp["rate"] * (
+                            dt + imp["bend"] * NUDGE_TAU_FRAMES
+                            * (1.0 - math.exp(-dt / NUDGE_TAU_FRAMES)))
+                        points.append((float(at), float(pos)))
+                points.append((seg["end_frame"],
+                               seg["end_offset_frames"]))
+                dedup = {}
+                for at, pos in sorted(points):
+                    dedup[float(at)] = float(pos)
+                seg["warp_frames"] = sorted(dedup.items())
             if seg["end_frame"] - seg["start_frame"] > 1:
                 self.segments[i].append(seg)
             self.open_seg[i] = None
@@ -218,16 +250,41 @@ class _Reconstructor:
             # して不変に保つ)。
             implied = seg["anchor_frames"] \
                 + (frame - seg["anchor_frame"]) * seg["rate"]
-            if not want or seg["rate"] != d["rate"] \
-                    or abs(implied - d["position"]) > 1.5:
-                self._close_seg(i, frame, end_pos=implied)
+            deviation = abs(implied - d["position"]) > 1.5
+            if not want or seg["rate"] != d["rate"] or d["seg_cut"] \
+                    or (deviation and not d["bend_interval"]):
+                if d["seg_cut"] and d["seg_cut_pos"] is not None:
+                    end_pos = d["seg_cut_pos"]
+                elif d["bend_interval"] or seg.get("nudge_impulses"):
+                    end_pos = d["position"]
+                else:
+                    end_pos = implied
+                self._close_seg(i, frame, end_pos=end_pos)
                 seg = None
+            elif deviation and d["bend_interval"]:
+                # The deviation IS the performed nudge travel:
+                # record the actual position as a warp point and
+                # re-anchor, instead of cutting the clip.
+                seg.setdefault("warp_frames", []).append(
+                    (float(frame), float(d["position"])))
+                seg["anchor_frames"] = float(d["position"])
+                seg["anchor_frame"] = float(frame)
+        d["bend_interval"] = False
+        d["seg_cut"] = False
+        d["seg_cut_pos"] = None
         if want and seg is None:
-            self.open_seg[i] = dict(
+            seg = dict(
                 track=d["track"], start_frame=float(frame),
                 offset_frames=float(d["position"]), rate=d["rate"],
                 anchor_frames=float(d["position"]),
-                anchor_frame=float(frame))
+                anchor_frame=float(frame),
+                warp_frames=[(float(frame), float(d["position"]))],
+                nudge_impulses=[], warp_breaks=[])
+            if d["nudge_bend"]:
+                seg["nudge_impulses"].append(dict(
+                    frame=float(frame), position=float(d["position"]),
+                    bend=float(d["nudge_bend"]), rate=float(d["rate"])))
+            self.open_seg[i] = seg
 
     # -- 時間を進める --------------------------------------------------
     def _advance_deck(self, i, to_frame):
@@ -235,6 +292,19 @@ class _Reconstructor:
         while d["playing"] and d["track"] is not None \
                 and d["at"] < to_frame:
             rate = d["rate"]
+            bend = d["nudge_bend"]
+            if bend:
+                # Integrate the exponential bend in audio-block
+                # chunks (the engine renders block-average rate);
+                # after ~5 tau the bend is negligible and the
+                # analytic path below takes over again.
+                d["bend_interval"] = True
+                chunk = min(float(to_frame), d["at"] + 256.0)
+                dt = chunk - d["at"]
+                if dt > 0:
+                    decay = math.exp(-dt / NUDGE_TAU_FRAMES)
+                    avg_bend = bend * (NUDGE_TAU_FRAMES / dt) * (1.0 - decay)
+                    rate = d["rate"] * (1.0 + avg_bend)
             step_end = float(to_frame)
             hit = None
             if d["loop_active"] and d["loop_end"] is not None \
@@ -247,8 +317,15 @@ class _Reconstructor:
                 end_at = d["at"] + (d["duration"] - d["position"]) / rate
                 if end_at < step_end:
                     step_end, hit = end_at, "end"
+            if bend:
+                step_end = min(step_end, d["at"] + 256.0)
             step_end = max(step_end, d["at"])
-            d["position"] += (step_end - d["at"]) * rate
+            dt = step_end - d["at"]
+            d["position"] += dt * rate
+            if bend and dt > 0:
+                d["nudge_bend"] = bend * math.exp(-dt / NUDGE_TAU_FRAMES)
+                if abs(d["nudge_bend"]) < 1e-6:
+                    d["nudge_bend"] = 0.0
             d["at"] = step_end
             if hit == "wrap":
                 self._close_seg(i, step_end)
@@ -258,7 +335,7 @@ class _Reconstructor:
                 d["position"] = float(d["duration"])
                 d["playing"] = False
                 self._close_seg(i, step_end)
-            elif step_end <= d["at"]:
+            elif dt <= 0:
                 break
         d["at"] = float(to_frame)
 
@@ -314,16 +391,30 @@ class _Reconstructor:
             d = fresh
         elif action == "play" and d is not None:
             if d["track"] is not None:
+                if value and d["cue_preview"]:
+                    # PLAY converts a CUE preview to ordinary
+                    # playback; the open segment simply continues.
+                    d["cue_preview"] = False
+                    d["cue_held"] = False
                 if d["duration"] is not None \
                         and d["position"] >= d["duration"]:
                     d["position"] = 0.0
                 d["playing"] = bool(value)
+                if not value:
+                    d["cue_preview"] = False
+                    d["cue_held"] = False
+                    d["nudge_bend"] = 0.0
         elif action == "seek" and d is not None:
             if d["track"] is not None:
+                d["seg_cut"] = True
+                d["seg_cut_pos"] = d["position"]
                 pos = float(value or 0)
                 if d["duration"] is not None:
                     pos = min(max(pos, 0.0), d["duration"])
                 d["position"] = pos
+                d["cue_preview"] = False
+                d["cue_held"] = False
+                d["nudge_bend"] = 0.0
         elif action == "jog" and d is not None:
             # Pass 28: a jog DELTA in frames (the engine applies
             # it to its live position with no quantize snap).
@@ -348,6 +439,11 @@ class _Reconstructor:
             # clip's span. Deliberate edits (seek / cue_jump /
             # hotcue_jump) still cut, exactly as before.
             if d["track"] is not None:
+                seg0 = self.open_seg[index]
+                if seg0 is not None and seg0.get("nudge_impulses"):
+                    seg0.setdefault("warp_breaks", []).append(float(frame))
+                    seg0.setdefault("warp_frames", []).append(
+                        (float(frame), float(d["position"])))
                 pos = d["position"] + float(value or 0)
                 if d["duration"] is not None:
                     pos = min(max(pos, 0.0), d["duration"])
@@ -356,6 +452,52 @@ class _Reconstructor:
                 if seg is not None:
                     seg["anchor_frames"] = float(pos)
                     seg["anchor_frame"] = float(frame)
+        elif action == "nudge" and d is not None:
+            # Jog SIDE mirror (2026-12-13): playing = temporary
+            # rate bend (impulse + exponential decay, integrated
+            # in _advance_deck); stopped = 1 ms/tick position move.
+            if d["track"] is not None:
+                ticks = float(value or 0)
+                if d["playing"]:
+                    d["nudge_bend"] = min(NUDGE_BEND_MAX, max(
+                        -NUDGE_BEND_MAX,
+                        d["nudge_bend"] + ticks * NUDGE_BEND_PER_TICK))
+                    seg = self.open_seg[index]
+                    if seg is not None:
+                        seg.setdefault("nudge_impulses", []).append(dict(
+                            frame=float(frame),
+                            position=float(d["position"]),
+                            bend=float(d["nudge_bend"]),
+                            rate=float(d["rate"])))
+                        seg.setdefault("warp_frames", []).append(
+                            (float(frame), float(d["position"])))
+                else:
+                    d["position"] += ticks * (RATE // 1000)
+                    if d["duration"] is not None:
+                        d["position"] = min(max(d["position"], 0.0),
+                                             d["duration"])
+        elif action == "cue_preview_start" and d is not None:
+            if d["track"] is not None:
+                d["position"] = float(value if value is not None
+                                       else d["cue"])
+                d["playing"] = True
+                d["cue_preview"] = True
+                d["cue_held"] = True
+                d["nudge_bend"] = 0.0
+        elif action == "cue_preview_end" and d is not None:
+            if d["track"] is not None and d["cue_preview"]:
+                d["seg_cut"] = True
+                d["seg_cut_pos"] = d["position"]
+                d["position"] = float(value if value is not None
+                                       else d["cue"])
+                d["playing"] = False
+                d["cue_preview"] = False
+                d["cue_held"] = False
+                d["nudge_bend"] = 0.0
+        elif action == "cue_press" and d is not None:
+            pass  # duplicate press while previewing: no-op mirror
+        elif action == "cue_release" and d is not None:
+            d["cue_held"] = False  # release after return-and-stop
         elif action in DECK_PARAMS and d is not None:
             d["params"][action] = float(value)
             self._record((index, action), frame, float(value))
@@ -367,13 +509,23 @@ class _Reconstructor:
         elif action == "cue_jump" and d is not None:
             if d["track"] is not None:
                 # Pass 41 mirror: CUE returns AND stops.
+                d["seg_cut"] = True
+                d["seg_cut_pos"] = d["position"]
                 d["position"] = d["cue"]
                 d["playing"] = False
+                d["cue_preview"] = False
+                d["cue_held"] = False
+                d["nudge_bend"] = 0.0
         elif action == "hotcue_set" and d is not None:
             if d["track"] is not None:
                 d["hotcues"][int(value)] = d["position"]
         elif action == "hotcue_jump" and d is not None:
             if int(value) in d["hotcues"]:
+                d["seg_cut"] = True
+                d["seg_cut_pos"] = d["position"]
+                d["cue_preview"] = False
+                d["cue_held"] = False
+                d["nudge_bend"] = 0.0
                 # Pass 41 mirror: a hot cue fires playback.
                 # (Any AUTO SYNC alignment arrives as its own
                 # journalled sync / sync_align events, as with a
@@ -436,6 +588,7 @@ class _Reconstructor:
                         or self.set_bpm_series[-1][1] != bpm:
                     self.set_bpm_series.append((frame, bpm))
         elif action == "sync" and d is not None:
+            d["nudge_bend"] = 0.0
             other = self.decks[1 - index]
             if value and d["track"] and other["track"]:
                 own_bpm = self.bpms.get(d["track"])
@@ -465,8 +618,15 @@ class _Reconstructor:
                          hotcues=dict(d["hotcues"]),
                          loop_start=d["loop_start"],
                          loop_end=d["loop_end"],
-                         loop_active=d["loop_active"])
+                         loop_active=d["loop_active"],
+                         cue_preview=d["cue_preview"],
+                         cue_held=d["cue_held"],
+                         nudge_bend=d["nudge_bend"])
                     for d in self.decks]
+        for d in self.decks:
+            d["cue_preview"] = False
+            d["cue_held"] = False
+            d["nudge_bend"] = 0.0
         self.preview = (snapshot, frame + float(seconds or 0) * RATE)
 
     def _end_preview(self, frame):
@@ -497,6 +657,14 @@ class _Reconstructor:
             for seg in segs:
                 seg["start_frame"] -= shift
                 seg["end_frame"] -= shift
+                if seg.get("warp_frames"):
+                    seg["warp_frames"] = [(f - shift, pos)
+                                           for f, pos in seg["warp_frames"]]
+                for imp in seg.get("nudge_impulses") or []:
+                    imp["frame"] -= shift
+                if seg.get("warp_breaks"):
+                    seg["warp_breaks"] = [f - shift
+                                           for f in seg["warp_breaks"]]
 
         def shifted(series):
             if not series:
@@ -635,8 +803,12 @@ def _coalesce_segments(segments, bpms, set_bpm):
     for seg in segments:
         source_end = seg.get("end_offset_frames", seg["offset_frames"] +
                              (seg["end_frame"] - seg["start_frame"]) * seg["rate"])
-        warp = [(seg["start_frame"], seg["offset_frames"]),
-                (seg["end_frame"], source_end)]
+        warp = list(seg.get("warp_frames") or [])
+        if not warp or warp[0][0] > seg["start_frame"]:
+            warp.insert(0, (seg["start_frame"], seg["offset_frames"]))
+        if warp[-1][0] < seg["end_frame"]:
+            warp.append((seg["end_frame"], source_end))
+        warp = sorted({float(f): float(pos) for f, pos in warp}.items())
         if merged:
             prev = merged[-1]
             bpm = bpms.get(seg["track"]) or set_bpm
@@ -649,8 +821,15 @@ def _coalesce_segments(segments, bpms, set_bpm):
                     and seg["start_frame"] - prev["end_frame"] <= 1.5 \
                     and abs(seg["offset_frames"] - prev_end_pos) \
                     <= _absorb_frames(bpm):
+                old_end = prev["end_frame"]
                 prev["end_frame"] = seg["end_frame"]
-                prev["warp_frames"].extend(warp[1:])
+                prev["warp_frames"].extend(
+                    [(f, pos) for f, pos in warp if f > old_end])
+                prev["warp_frames"] = sorted(
+                    {float(f): float(pos)
+                     for f, pos in prev["warp_frames"]}.items())
+                prev.setdefault("nudge_impulses", []).extend(
+                    seg.get("nudge_impulses") or [])
                 if seg.get("end_offset_frames") is not None:
                     prev["end_offset_frames"] = seg["end_offset_frames"]
                 else:
@@ -849,6 +1028,10 @@ def build_perf_plan(recon, set_bpm, track_meta=None):
                     offset_s * bpm / 60.0 + beat_at(frame) - beat_at(seg["start_frame"]))
                     for frame, source in seg["warp_frames"]],
             })
+            if seg.get("nudge_impulses"):
+                warnings.append(
+                    f"{seg['track']}: ジョグ側面ナッジは Warp マーカーで"
+                    "近似しています (ベンド曲線の標本化)")
             if abs(seg["rate"] * bpm - set_bpm) > 0.5:
                 warnings.append(
                     f"{seg['track']}: デッキ rate × 曲 BPM が基準 SET BPM と"
