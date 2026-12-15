@@ -12,6 +12,45 @@ def responsive(elapsed_seconds, ticks, worst_gap_seconds):
     return elapsed_seconds >= 59.0 and ticks >= 1000 and worst_gap_seconds <= 1.0
 
 
+def prepare_observation(window, on_abort):
+    """Keep one interactive exit inside the modal dialog, never a device control."""
+    from PySide6.QtCore import QEvent, QObject, Qt
+    from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
+
+    window.centralWidget().setEnabled(False)
+    window.setAcceptDrops(False)
+    window.setWindowTitle("MixAble | 未接続の画面確認 (60 s)")
+    window.show()
+    window.show_audio_diagnostics()
+    dialog = window.audio_diagnostic_dialog
+    # A disabled modal window blocks even its owner's Close action on Windows.
+    # Reparent its layout so later refreshes cannot re-enable any device button.
+    controls = QWidget(dialog)
+    controls.setLayout(dialog.layout())
+    controls.setEnabled(False)
+    layout = QVBoxLayout(dialog)
+    stop = QPushButton("確認を中止 / Stop check", dialog)
+    stop.setObjectName("abortStageA")
+    stop.setAutoDefault(False)
+    layout.addWidget(stop)
+    layout.addWidget(controls, 1)
+    stop.clicked.connect(lambda: on_abort("button"))
+    stop.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    class WatchClose(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() in (QEvent.Type.Close, QEvent.Type.Hide):
+                on_abort("settings" if obj is dialog else "main")
+            return False
+
+    observer = WatchClose(dialog)
+    dialog._close_observer = observer
+    dialog.installEventFilter(observer)
+    window.installEventFilter(observer)
+    dialog.refresh()
+    return dialog
+
+
 def main():
     if len(sys.argv) != 1:
         raise SystemExit("This check takes no arguments.")
@@ -58,16 +97,17 @@ def main():
         app.setStyleSheet(STYLE)
         save("opening")
         window = Window()
-        # Exercise the production timers and close path while the operator
-        # observes. Keep the window manager's normal Close action available.
-        window.centralWidget().setEnabled(False)
-        window.setAcceptDrops(False)
-        window.setWindowTitle("MixAble | 未接続の画面確認 (60 s)")
-        window.show()
-        window.show_audio_diagnostics()
-        dialog = window.audio_diagnostic_dialog
-        dialog.setEnabled(False)
-        dialog.refresh()
+        finishing = False
+
+        def abort(reason):
+            nonlocal finishing
+            if finishing:
+                return
+            finishing = True
+            report["aborted"] = reason
+            app.exit(1)
+
+        dialog = prepare_observation(window, abort)
         (run / "diagnostics.json").write_text(
             json.dumps(window.audio_diagnostic_snapshot(), indent=2), encoding="utf-8")
         save("observing")
@@ -91,6 +131,10 @@ def main():
         window.timer.timeout.connect(count_tick)
 
         def finish():
+            nonlocal finishing
+            if finishing:
+                return
+            finishing = True
             record_observation()
             report["windows_visible"] = window.isVisible() and dialog.isVisible()
             save("closing")
@@ -101,7 +145,9 @@ def main():
         timer.setTimerType(Qt.TimerType.PreciseTimer)
         timer.timeout.connect(finish)
         timer.start(60_000)
-        exit_code = app.exec()
+        exit_code = 1 if finishing else app.exec()
+        timer.stop()
+        finishing = True
         if "elapsed_seconds" not in report:
             record_observation()  # Early exit: retain timing but never pass.
         if not window._closing:
@@ -117,7 +163,7 @@ def main():
         )
         access = startup_guard.snapshot()
         report["ok"] = bool(
-            exit_code == 0 and "slot_error" not in report
+            exit_code == 0 and "slot_error" not in report and "aborted" not in report
             and report.get("windows_visible")
             and responsive(report["elapsed_seconds"], report["gui_ticks"],
                            report["max_tick_gap_seconds"])
@@ -125,7 +171,7 @@ def main():
             and not access["blocked_attempts"] and not access["loaded_modules"]
             and not any(report[k] for k in ("close_failed", "audio_attempted", "audio_stream",
                                             "midi_backend", "callbacks", "device_journal")))
-        save("finished")
+        save("aborted" if "aborted" in report else "finished")
         return 0 if report["ok"] else 1
     except BaseException as error:
         report["error_type"] = type(error).__name__
