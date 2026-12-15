@@ -1,5 +1,17 @@
 # MUSE引き継ぎ — MixAble 音声 / Live修復
 
+## 12/15 かまはげた・Codex 共同検証の引き継ぎ
+
+**使用・配布保留。0x139の原因未特定。このPCでの画面・音声・MIDI実行記録はまだない。**
+Codex は実装・Windows CIと証跡の突合、かまはげたは別条件での反証・レビュー、実機移行と統合の判断は本人。
+[段階Aの順序と中止条件](HARDWARE_VALIDATION_PLAN_2026-12-12.md) を優先。以下は異なる版の測定で、1つの実機試験ではない。
+
+- #17・#19：機器の自動接続・再試行を防ぎ、途中の失敗でもMASTER/CUEを逆順解放。機器情報と補助診断の同時障害を分けて表示。[#19 Windows CI](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/49482736643) は60秒・1281応答・最大78 ms、バックエンド読込試行なし。かまはげたの再検算41/41。#19統合後の頭は d9d4243。
+- #18：等速以外のKEY LOCK開始直後の7サンプル欠落とTEMPO/SYNC切替の段差を修正。[検査基準](DSP_TRANSITIONS_2026-12-15.md)。ループ折返しや手動ジャンプの段差は別件。
+- #20・[#21](https://github.com/coshimagame/MixCraft-DJ-Studio/pull/21)：逆相440 Hzで最大35.2 Hzの音程ずれ、音量比0.171〜0.547。左右差で探索する限定修正の[別CI](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/49483496389)では近い逆相含む12条件で誤差最大0.0111 Hz、音量比0.99997〜1.00002。実曲の連続雑音と同じ原因とは限らない。
+- [#22 比較CI](https://github.com/coshimagame/MixCraft-DJ-Studio/actions/runs/49484085046)：左右別に正規化し探索幅を±1200にした候補は24条件中14条件しか目標に届かず、合成打音64個でピーク検出が1個不足・4個余分（現行は両方0）。一律採用を見送る。実環境のCPU負荷は未検証。
+- #23：旧画面は無効な設定ダイアログが本体の閉じる操作も遮るおそれがあった。検査専用の中止ボタン・Esc・×を追加。旧版の了承を別の版に流用しない。次の段階は未接続の画面だけ。ASIO・物理MASTER/CUE・DDJ-RB操作・Live 10での実際の演奏と編集の照合は別途。
+
 12/12の最新依頼: [MUSEへの調査・改善プロンプト](MUSE_INVESTIGATION_REQUEST_2026-12-12.md)。
 [実機確認計画・音質とDDJ応答性の判定案](HARDWARE_VALIDATION_PLAN_2026-12-12.md) を追加。
 保存済みダンプ/配布物のハッシュ一致を再確認。0x139の根本原因は未特定。
