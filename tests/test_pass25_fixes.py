@@ -192,6 +192,7 @@ def _rig_asio_rb(fail=()):
 
 
 def _use_auto(window, monkeypatch, fake, tmp_path):
+    window.disconnect_audio()  # module-scoped window: release the preceding test output
     monkeypatch.setattr(appmod, 'sd', fake)
     window.data_dir = tmp_path
     window.devices.setCurrentIndex(0)   # 'auto'
@@ -246,14 +247,17 @@ def test_late_rb_requires_manual_reconnect(window, tmp_path, monkeypatch):
     window.start_audio()
     assert window._audio_on_rb is False
     assert window.stream is not None
-    # The RB appears (plugged in / driver freed): the signature
-    # changes, so the next retry window re-runs the ladder.
+    # A newly available controller must never steal the active output.
     fake2 = _rig_asio_rb()
     monkeypatch.setattr(appmod, 'sd', fake2)
     window._audio_retry_due = 0.0
     window._maybe_retry_audio(time.monotonic())
     assert fake2.calls == []
     assert window._audio_on_rb is False
+    original = window.stream
+    window.start_audio()
+    assert window.stream is original and fake2.calls == []
+    window.disconnect_audio()
     window.start_audio()
     assert fake2.calls == [1]
     assert window._audio_on_rb is True

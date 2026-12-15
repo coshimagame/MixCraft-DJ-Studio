@@ -17,6 +17,7 @@ class AudioDiagnosticDialog(QDialog):
         self.setWindowTitle(self.trtext('Audio settings / diagnostics', '音声設定・診断'))
         layout = QVBoxLayout(self)
         connection = QHBoxLayout()
+        self.connection_buttons = {}
         for english, japanese, callback in (
             ('Scan outputs', '出力を検索', owner.refresh_audio_devices),
             ('Connect audio', '音声を接続', owner.start_audio),
@@ -25,14 +26,16 @@ class AudioDiagnosticDialog(QDialog):
             ('Disconnect MIDI', 'MIDIを切断', owner.midi.disconnect),
         ):
             button = QPushButton(self.trtext(english, japanese))
+            self.connection_buttons[english] = button
             button.clicked.connect(callback)
+            button.clicked.connect(self.refresh_connections)
             connection.addWidget(button)
         layout.addLayout(connection)
         connection_note = QLabel(self.trtext(
             'Outputs appear in the main device selector after Scan outputs. '
-            'Connection is manual; a failed attempt does not retry.',
+            'Disconnect audio before rescanning or changing outputs.',
             '検索した出力はメイン画面のデバイス選択欄に表示されます。'
-            '接続は手動です。失敗後の自動再試行は行いません。'))
+            '出力の変更・再検索は音声を切断してから行ってください。'))
         connection_note.setWordWrap(True)
         layout.addWidget(connection_note)
         self.exclusive = QCheckBox(self.trtext('WASAPI exclusive (next connection)', 'WASAPI排他（次回の接続から）'))
@@ -129,7 +132,24 @@ class AudioDiagnosticDialog(QDialog):
         self.owner._diagnostic_busy = False
         self.play.setEnabled(True)
 
+    def refresh_connections(self):
+        owner = self.owner
+        connected = owner.stream is not None or owner.cue_stream is not None
+        ready = not (owner._closing or owner._audio_busy or owner.midi._connecting
+                     or owner._audio_close_failed or owner.midi._faulted
+                     or owner._recording or owner._diagnostic_busy
+                     or owner.device_journal.failure is not None)
+        buttons = self.connection_buttons
+        buttons['Scan outputs'].setEnabled(ready and not connected)
+        buttons['Connect audio'].setEnabled(ready and not connected)
+        buttons['Disconnect audio'].setEnabled(connected)
+        buttons['Connect MIDI'].setEnabled(ready and not owner.midi.connected)
+        buttons['Disconnect MIDI'].setEnabled(owner.midi.connected)
+        if owner.device_journal.failure is not None or owner._audio_close_failed or owner.midi._faulted:
+            self.message.setText(owner.status.text())
+
     def refresh(self):
+        self.refresh_connections()
         if self.future is not None and self.future.done():
             future, self.future = self.future, None
             try:

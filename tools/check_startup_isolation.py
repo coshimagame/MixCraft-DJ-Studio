@@ -30,7 +30,7 @@ class Deny(importlib.abc.MetaPathFinder):
 
 
 sys.meta_path.insert(0, Deny())
-from device_journal import DeviceCleanupError, DeviceJournal
+from device_journal import DeviceCleanupError, DeviceJournal, DeviceJournalError
 import i18n
 import build as build_config
 import startup_guard
@@ -144,13 +144,56 @@ class JournalChecks(unittest.TestCase):
         self.assertEqual(caught.exception.resource, 'port')
 
 
+    def test_journal_loss_blocks_both_backends_but_never_skips_teardown(self):
+        for failed_phase in ('begin', 'complete', 'error'):
+            journal = DeviceJournal('unused')
+            events = []
+            def write(operation, phase, token, **details):
+                if phase == failed_phase or operation.endswith('close'):
+                    raise OSError('disk full')
+            def acquire():
+                events.append('open')
+                if failed_phase == 'error':
+                    raise ValueError('driver error')
+                return 'resource'
+            journal.write = write
+            with self.assertRaises(DeviceJournalError):
+                journal.run('audio.open', acquire, cleanup=events.append)
+            self.assertIn('audio.open/' + failed_phase, journal.failure)
+            journal.release('midi.close', lambda: events.append('close'))
+            journal.write = lambda *args, **details: None
+            with self.assertRaises(DeviceJournalError):
+                journal.run('midi.open_input', acquire)
+            self.assertEqual(events, {'begin': ['close'], 'complete': ['open', 'resource', 'close'],
+                                      'error': ['open', 'close']}[failed_phase])
+
+    def test_rollback_links_to_original_token_and_preserves_port(self):
+        journal = DeviceJournal('unused')
+        records = []
+        def write(operation, phase, token, **details):
+            if (operation, phase) == ('midi.open_output', 'complete'):
+                raise OSError('no space')
+            records.append((operation, phase, token, details))
+        journal.write = write
+        with self.assertRaises(DeviceJournalError):
+            journal.run('midi.open_output', object, cleanup=lambda port: None, port='DDJ-RB')
+        self.assertEqual([row[:2] for row in records], [('midi.open_output', 'begin'),
+            ('midi.open_output.rollback_close', 'begin'), ('midi.open_output.rollback_close', 'complete')])
+        self.assertEqual(records[1][2], records[2][2])
+        self.assertEqual(records[2][3], {'parent_token': records[0][2], 'port': 'DDJ-RB'})
+
+
 class AudioControlChecks(unittest.TestCase):
     def rig(self):
-        cls = window_methods({'start_audio', '_release_stream', '_maybe_retry_audio'})
+        cls = window_methods({'start_audio', '_audio_action_blocked', 'refresh_audio_devices',
+                              '_release_stream', '_maybe_retry_audio'})
         win = cls()
         win._closing = win._audio_busy = win._audio_close_failed = False
         win._recording = win._diagnostic_busy = False
         win._failed_audio_streams = []
+        win.stream = win.cue_stream = None
+        win.device_journal = DeviceJournal('unused')
+        win.midi = SimpleNamespace(_connecting=False, _faulted=False)
         win._apply_status = lambda: None
         win.calls = []
         win._ensure_audio_backend = lambda: win.calls.append('import')
@@ -187,6 +230,28 @@ class AudioControlChecks(unittest.TestCase):
             self.assertTrue(win._audio_close_failed)
             win.start_audio()
             self.assertEqual(win.calls, ['close'])
+
+
+    def test_scan_and_reconnect_never_steal_an_active_output(self):
+        for field in ('stream', 'cue_stream', '_diagnostic_busy', '_recording'):
+            win = self.rig()
+            setattr(win, field, object())
+            win.refresh_audio_devices()
+            win.start_audio()
+            self.assertEqual(win.calls, [], field)
+
+    def test_log_failure_does_not_abandon_owned_stream(self):
+        win = self.rig()
+        def no_disk(*args, **kwargs):
+            raise OSError('disk offline')
+        win.device_journal.write = no_disk
+        stream = SimpleNamespace(stop=lambda: win.calls.append('stop'),
+                                 close=lambda: win.calls.append('close'))
+        win._release_stream(stream, 'master')
+        win.start_audio()
+        win.refresh_audio_devices()
+        self.assertFalse(win._audio_close_failed)
+        self.assertEqual(win.calls, ['stop', 'close'])
 
 
 class FakeMidi:
@@ -260,7 +325,63 @@ class MidiChecks(unittest.TestCase):
         self.assertEqual(backend.opens, 1)
 
 
+    def test_optional_led_log_failure_rolls_back_both_ports_once(self):
+        backend = FakeMidi()
+        _, controller = self.rig(backend)
+        controller.journal = DeviceJournal('unused')
+        closed = []
+        backend.port.close = lambda: closed.append('input')
+        backend.output_names = lambda: ['DDJ-RB']
+        backend.open_output = lambda name: SimpleNamespace(close=lambda: closed.append('output'))
+        def write(operation, phase, token, **details):
+            if (operation, phase) == ('midi.open_output', 'complete'):
+                raise OSError('disk full')
+        controller.journal.write = write
+        controller.connect()
+        self.assertFalse(controller.connected)
+        self.assertIn('disk full', controller.window._status_fn('en'))
+        controller.connect()
+        controller.close()
+        self.assertEqual(backend.scans, 1)
+        self.assertEqual(closed, ['output', 'input'])
+
+    def test_optional_led_driver_error_reports_input_only(self):
+        backend = FakeMidi()
+        _, controller = self.rig(backend)
+        backend.output_names = lambda: ['DDJ-RB']
+        def fail(name):
+            raise OSError('busy')
+        backend.open_output = fail
+        controller.connect()
+        self.assertTrue(controller.connected)
+        self.assertIn('input only', controller.window._status_fn('en'))
+        controller.close()
+
+    def test_midi_never_scans_during_diagnosis_or_recording(self):
+        backend = FakeMidi()
+        _, controller = self.rig(backend)
+        for field in ('_diagnostic_busy', '_recording', '_audio_busy', '_audio_close_failed'):
+            setattr(controller.window, field, True)
+            controller.connect()
+            setattr(controller.window, field, False)
+        self.assertEqual(backend.scans, 0)
+
+
 class PackagingChecks(unittest.TestCase):
+    def test_smoke_has_no_device_path_and_cli_rejects_before_qt(self):
+        smoke = ast.parse((ROOT / 'smoke.py').read_text(encoding='utf-8-sig'))
+        self.assertFalse(calls(smoke) & {'query_devices', 'query_hostapis', 'start_audio', 'connect'})
+        before_qt = []
+        for node in APP.body:
+            if isinstance(node, ast.ImportFrom) and node.module.startswith('PySide6'):
+                break
+            if isinstance(node, ast.If) and '--audio-smoke-test' in ast.unparse(node.test):
+                before_qt.append(node)
+        with patch.object(sys, 'argv', ['app.py', '--audio-smoke-test', 'unused']):
+            with self.assertRaisesRegex(SystemExit, 'suspended'):
+                exec(compile(ast.Module(body=before_qt, type_ignores=[]), '<guard>', 'exec'),
+                     {'sys': sys, '__name__': '__main__'})
+
     def test_build_module_does_not_import_midi(self):
         self.assertNotIn('mido', sys.modules)
         self.assertNotIn('rtmidi', sys.modules)
