@@ -7,6 +7,11 @@ import tempfile
 import time
 
 
+def responsive(elapsed_seconds, ticks, worst_gap_seconds):
+    """Gate actual observation time, not teardown time or just one tick."""
+    return elapsed_seconds >= 59.0 and ticks >= 1000 and worst_gap_seconds <= 1.0
+
+
 def main():
     if len(sys.argv) != 1:
         raise SystemExit("This check takes no arguments.")
@@ -20,6 +25,8 @@ def main():
     run = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
     os.environ["LOCALAPPDATA"] = str(run / "profile")
     report = {"ok": False, "stage": "import", "devices": startup_guard.snapshot()}
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        report["ci_checkout"] = os.environ.get("GITHUB_SHA")
     print("Stage A report:", run / "result.json", flush=True)
 
     def save(stage):
@@ -66,13 +73,25 @@ def main():
         save("observing")
         started = time.monotonic()
         ticks = 0
+        last_tick = started
+        worst_gap = 0.0
 
         def count_tick():
-            nonlocal ticks
+            nonlocal ticks, last_tick, worst_gap
+            now = time.monotonic()
+            worst_gap = max(worst_gap, now - last_tick)
+            last_tick = now
             ticks += 1
 
+        def record_observation():
+            now = time.monotonic()
+            report.update(elapsed_seconds=now - started, gui_ticks=ticks,
+                          max_tick_gap_seconds=max(worst_gap, now - last_tick))
+
         window.timer.timeout.connect(count_tick)
+
         def finish():
+            record_observation()
             report["windows_visible"] = window.isVisible() and dialog.isVisible()
             save("closing")
             app.exit(0 if window.close() else 1)
@@ -83,8 +102,8 @@ def main():
         timer.timeout.connect(finish)
         timer.start(60_000)
         exit_code = app.exec()
-        report["elapsed_seconds"] = time.monotonic() - started
-        report["gui_ticks"] = ticks
+        if "elapsed_seconds" not in report:
+            record_observation()  # Early exit: retain timing but never pass.
         if not window._closing:
             window.close()
         report.update(
@@ -99,7 +118,9 @@ def main():
         access = startup_guard.snapshot()
         report["ok"] = bool(
             exit_code == 0 and "slot_error" not in report
-            and report.get("windows_visible") and ticks > 0
+            and report.get("windows_visible")
+            and responsive(report["elapsed_seconds"], report["gui_ticks"],
+                           report["max_tick_gap_seconds"])
             and report["close_complete"] and access["active"]
             and not access["blocked_attempts"] and not access["loaded_modules"]
             and not any(report[k] for k in ("close_failed", "audio_attempted", "audio_stream",
