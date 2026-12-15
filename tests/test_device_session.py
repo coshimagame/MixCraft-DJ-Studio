@@ -116,3 +116,115 @@ def test_failed_start_record_closes_every_handle_and_blocks_scans(rig, phase):
     if phase == 'complete':
         expected.append(('stop', 0))
     assert events == expected + [('close', 0)]
+
+
+@pytest.mark.parametrize('attribute, index, teardown', [
+    ('samplerate', 1, [('close', 1), ('close', 0)]),
+    ('latency', 0, [('start', 0), ('start', 1), ('stop', 1), ('close', 1),
+                    ('stop', 0), ('close', 0)]),
+])
+def test_endpoint_metadata_failure_retires_both_streams(rig, attribute, index, teardown):
+    window, fake, events = rig
+    factory = fake.OutputStream
+
+    class Broken(SimpleNamespace):
+        def __getattribute__(self, key):
+            if key == attribute:
+                raise OSError('metadata unavailable')
+            return super().__getattribute__(key)
+
+    def wrapped(device, **kwargs):
+        endpoint = factory(device=device, **kwargs)
+        return Broken(**vars(endpoint)) if device == index else endpoint
+
+    fake.OutputStream = wrapped
+    window.start_audio()
+    assert window.stream is window.cue_stream is None
+    assert not window._cue_live and not window._audio_on_rb
+    assert window.audio_diag['outcome'] == 'silent'
+    assert 'metadata unavailable' in window.status.text()
+    for callback in fake.callbacks:
+        output = np.full((32, 2), np.nan, np.float32)
+        callback(output, len(output), None, None)
+        assert np.all(output == 0)
+    assert window.engine.frame == 0
+    window.disconnect_audio()
+    assert events == [('open', 0), ('open', 1)] + teardown
+
+
+@pytest.mark.parametrize('connecting', ['audio', 'midi'])
+def test_busy_connection_rejects_recording_and_audition(rig, monkeypatch, connecting):
+    window, fake, events = rig
+    window.start_audio()
+    window.show_audio_diagnostics()
+    dialog = window.audio_diagnostic_dialog
+    monkeypatch.setattr(app, 'WavRecorder', lambda: pytest.fail('unexpected recorder'))
+    with monkeypatch.context() as busy:
+        if connecting == 'audio':
+            busy.setattr(window, '_audio_busy', True)
+        else:
+            busy.setattr(window.midi, '_connecting', True)
+        dialog.refresh_connections()
+        assert not dialog.play.isEnabled()
+        window.toggle_recording()
+        dialog.start_original()
+        expected = app.i18n.tr('device_change_busy', window.lang)
+        assert window.status.text() == dialog.message.text() == expected
+        assert not window._recording and not window.rec_button.isChecked()
+        assert dialog.future is None and not window._diagnostic_busy
+    dialog.refresh_connections()
+    assert dialog.play.isEnabled()
+
+
+def test_audition_and_recording_are_mutually_exclusive(rig, monkeypatch):
+    window, fake, events = rig
+    window.start_audio()
+    window.show_audio_diagnostics()
+    dialog = window.audio_diagnostic_dialog
+    monkeypatch.setattr(app, 'WavRecorder', lambda: pytest.fail('unexpected recorder'))
+    with monkeypatch.context() as busy:
+        busy.setattr(window, '_diagnostic_busy', True)
+        window.toggle_recording()
+        assert not window._recording
+        assert window.status.text() == app.i18n.tr('original_busy', window.lang)
+    with monkeypatch.context() as busy:
+        busy.setattr(window, '_recording', True)
+        dialog.start_original()
+        assert dialog.future is None and not window._diagnostic_busy
+        assert dialog.message.text() == app.i18n.tr('recording_busy', window.lang)
+
+
+def test_failed_audition_submit_releases_busy_flag(rig, monkeypatch):
+    window, fake, events = rig
+    window.start_audio()
+    window.show_audio_diagnostics()
+    dialog = window.audio_diagnostic_dialog
+    window.stream.active = True
+    window.stream.samplerate = 48000
+    def fail(*args):
+        raise RuntimeError('pool unavailable')
+    with monkeypatch.context() as setup:
+        setup.setattr(window.decks[0].wave, 'track', SimpleNamespace(path='unused'))
+        setup.setattr(window.pool, 'submit', fail)
+        dialog.start_original()
+    assert dialog.message.text() == 'pool unavailable'
+    assert dialog.future is None and not window._diagnostic_busy
+    assert dialog.play.isEnabled()
+
+
+def test_double_failure_reaches_status_and_diagnostics(rig):
+    window, fake, events = rig
+    fake.fail = ('open', 1)
+    write = window.device_journal.write
+    def fail(operation, phase, token, **details):
+        if phase == 'error':
+            raise OSError('disk full')
+        write(operation, phase, token, **details)
+    window.device_journal.write = fail
+    window.start_audio()
+    report = window.audio_diagnostic_snapshot()
+    assert 'simulated failure' in window.status.text()
+    assert 'simulated failure' in report['device_operation_error']
+    assert 'disk full' in report['device_log_failure']
+    assert report['reconnect_blocked']
+    assert events == [('open', 0), ('open', 1), ('close', 0)]

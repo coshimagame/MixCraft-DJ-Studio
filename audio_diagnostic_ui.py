@@ -1,5 +1,6 @@
 """On-demand audio settings/diagnostics; decoding stays on the worker pool."""
 import json
+import i18n
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -99,8 +100,9 @@ class AudioDiagnosticDialog(QDialog):
             self.owner.diagnostic_original.level = value / 100
 
     def start_original(self):
-        if self.owner._recording:
-            self.message.setText(self.trtext('Stop WAV recording before diagnosis.', '先にWAV録音を停止してください。'))
+        reason = self.owner.capture_block_reason()
+        if reason is not None:
+            self.message.setText(i18n.tr(reason, self.owner.lang))
             return
         track = self.owner.decks[self.deck.currentIndex()].wave.track
         if track is None:
@@ -121,7 +123,12 @@ class AudioDiagnosticDialog(QDialog):
         for deck in (0, 1):
             self.owner.engine.command('play', deck, False)
         self.play.setEnabled(False)
-        self.future = self.owner.pool.submit(prepare_original, track.path, stream.samplerate)
+        try:
+            self.future = self.owner.pool.submit(prepare_original, track.path, stream.samplerate)
+        except Exception as error:
+            self.stop_original()
+            self.message.setText(str(error))
+            return
         self.message.setText(self.trtext('Preparing native-rate PCM…', '出力レートのPCMを準備中…'))
 
     def stop_original(self):
@@ -130,15 +137,13 @@ class AudioDiagnosticDialog(QDialog):
             self.future = None
         self.owner.diagnostic_original = None
         self.owner._diagnostic_busy = False
-        self.play.setEnabled(True)
+        self.refresh_connections()
 
     def refresh_connections(self):
         owner = self.owner
         connected = owner.stream is not None or owner.cue_stream is not None
-        ready = not (owner._closing or owner._audio_busy or owner.midi._connecting
-                     or owner._audio_close_failed or owner.midi._faulted
-                     or owner._recording or owner._diagnostic_busy
-                     or owner.device_journal.failure is not None)
+        ready = owner.capture_block_reason() is None
+        self.play.setEnabled(ready and owner.stream is not None)
         buttons = self.connection_buttons
         buttons['Scan outputs'].setEnabled(ready and not connected)
         buttons['Connect audio'].setEnabled(ready and not connected)

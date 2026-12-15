@@ -19,6 +19,7 @@ class DeviceCleanupError(RuntimeError):
 class DeviceJournal:
     def __init__(self, directory):
         self.failure = None
+        self.operation_error = None
         self.directory = directory  # callable permits test/profile redirection
 
     def write(self, operation, phase, token, **details):
@@ -68,7 +69,14 @@ class DeviceJournal:
         try:
             result = callback()
         except Exception as error:
-            self._record(operation, 'error', token, dict(details, error=str(error)))
+            try:
+                self._record(operation, 'error', token, dict(details, error=str(error)))
+            except DeviceJournalError as journal_error:
+                # Keep the acquisition fault visible in the UI as well as
+                # the persistence failure. The latter must still block retries.
+                self.operation_error = f'{operation}: {error}'
+                raise DeviceJournalError(
+                    f'{self.operation_error} (device log: {journal_error})') from journal_error
             raise
         try:
             self._record(operation, 'complete', token, details)
