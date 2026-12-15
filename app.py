@@ -10,6 +10,9 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
+if __name__ == '__main__' and '--audio-smoke-test' in sys.argv:
+    raise SystemExit('Hardware smoke test suspended: use the approved staged validation plan.')
+
 def _enable_bundled_asio(roots=None):
     """Pass 24, item 6 — the user's 「asioもrbの使って」 (use the
     DDJ-RB's real ASIO, not the WASAPI substitute). sounddevice
@@ -2575,7 +2578,11 @@ class Window(QMainWindow):
         for deck in self.decks:
             deck.wave.update()
     def _apply_status(self):
-        self.status.setText(self._status_fn(self.lang))
+        journal = getattr(self, 'device_journal', None)
+        if journal is not None and journal.failure is not None:
+            self.status.setText(i18n.tr('device_log_failed', self.lang))
+        else:
+            self.status.setText(self._status_fn(self.lang))
     def _render_deck_key(self, deck, track):
         """Deck info sub-line (pass 13): ONE key notation — the
         Camelot code, the same notation as the set list's KEY
@@ -2610,9 +2617,26 @@ class Window(QMainWindow):
         if sd is None:
             sd = self.device_journal.run('audio.import', _import_audio_backend)
 
+    def _audio_action_blocked(self):
+        if self._closing or self._audio_busy or self.midi._connecting:
+            return True
+        if self.device_journal.failure is not None:
+            reason = 'device_log_failed'
+        elif self._audio_close_failed or self.midi._faulted:
+            reason = 'audio_close_failed'
+        elif self._recording or self._diagnostic_busy:
+            reason = 'audio_stop_first'
+        elif self.stream is not None or self.cue_stream is not None:
+            reason = 'audio_disconnect_first'
+        else:
+            return False
+        self._status_fn = lambda lang: i18n.tr(reason, lang)
+        self._apply_status()
+        return True
+
     def refresh_audio_devices(self):
         """Explicit scan from settings; construction and diagnostics never scan."""
-        if self._closing or self._audio_busy or self._audio_close_failed:
+        if self._audio_action_blocked():
             return
         self._audio_busy = True
         try:
@@ -2633,7 +2657,7 @@ class Window(QMainWindow):
         finally:
             self._audio_busy = False
 
-    def _open_stream(self, device, extra, channels=2, callback=None):
+    def _open_stream(self, device, extra, channels=2, callback=None, role='master'):
         """One format per user attempt. No rate/buffer/selector retry ladder."""
         cb = callback or self.callback
         options = dict(samplerate=RATE, channels=channels, blocksize=512,
@@ -2641,11 +2665,13 @@ class Window(QMainWindow):
         if extra is not None:
             options['extra_settings'] = extra
         is_rb_asio = False
+        host, name = '', 'system default'
         if device is not None:
             info = self._audio_inventory.query_devices(device)
             hosts = self._audio_inventory.query_hostapis()
             host = hosts[info['hostapi']]['name']
-            is_rb_asio = 'ASIO' in host and rb_name_match(info['name'], host)
+            name = info['name']
+            is_rb_asio = 'ASIO' in host and rb_name_match(name, host)
         if is_rb_asio:
             options.update(samplerate=44100, blocksize=0)
             options['callback'] = _NativeRateCallback(cb, RATE, 44100, channels)
@@ -2655,21 +2681,23 @@ class Window(QMainWindow):
         cue_endpoint = getattr(cb, '__name__', '') == 'callback_cue_paired'
         options['callback'] = DeviceCallback(options['callback'], self,
             options['samplerate'], cue_endpoint=cue_endpoint)
+        identity = dict(device=device, name=name, hostapi=host, role=role, channels=channels,
+                        rate=options['samplerate'], blocksize=options['blocksize'])
         stream = None
         try:
             stream = self.device_journal.run('audio.open', lambda: sd.OutputStream(**options),
-                cleanup=lambda value: value.close(), device=device, channels=channels,
-                rate=options['samplerate'], blocksize=options['blocksize'])
+                cleanup=lambda value: value.close(), **identity)
+            stream._mixable_start_attempted = False
+            stream._mixable_identity = identity
             stream._mixable_src_delay_seconds = getattr(
                 options['callback'].callback, 'delay_seconds', 0.0)
-            self.device_journal.run('audio.start', stream.start, device=device)
             return stream
         except Exception as error:
             if isinstance(error, DeviceCleanupError):
                 self._audio_close_failed = True
                 self._failed_audio_streams.append(error.resource)
             if stream is not None:
-                self._release_stream(stream, 'failed_start')
+                self._release_stream(stream, role)
             prefix = 'DDJ-RB ASIO: ' if is_rb_asio else ''
             raise RuntimeError(prefix + str(error)) from error
 
@@ -2677,10 +2705,12 @@ class Window(QMainWindow):
         # A failed stop must not skip close. Any uncertain teardown prohibits
         # subsequent opens in this process, including manual reconnect.
         self._audio_generation = getattr(self, '_audio_generation', 0) + 1
-        for operation in ('stop', 'close'):
+        identity = getattr(stream, '_mixable_identity', dict(role=role))
+        operations = ('stop', 'close') if getattr(stream, '_mixable_start_attempted', True) else ('close',)
+        for operation in operations:
             try:
-                self.device_journal.run('audio.' + operation,
-                    getattr(stream, operation), role=role)
+                self.device_journal.release('audio.' + operation,
+                    getattr(stream, operation), **identity)
             except Exception:
                 self._audio_close_failed = True
                 if stream not in self._failed_audio_streams:
@@ -2784,17 +2814,10 @@ class Window(QMainWindow):
 
     def start_audio(self):
         """Explicit UI/automation action, serialized; never called by a timer."""
-        if self._closing or self._audio_busy:
-            return
-        if self._audio_close_failed:
-            self._status_fn = lambda lang: i18n.tr('audio_close_failed', lang)
-            self._apply_status()
-            return
-        if self._recording or self._diagnostic_busy:
-            self._status_fn = lambda lang: i18n.tr('audio_stop_first', lang)
-            self._apply_status()
+        if self._audio_action_blocked():
             return
         self._audio_busy = True
+        self._audio_starting = True
         try:
             self._ensure_audio_backend()
             self._start_audio_once()
@@ -2802,14 +2825,13 @@ class Window(QMainWindow):
             self._status_fn = lambda lang, e=str(error): i18n.tr('audio_error', lang).format(error=e)
             self._apply_status()
         finally:
+            self._audio_starting = False
             self._audio_busy = False
 
     def _start_audio_once(self):
         self._audio_attempted = True
         self._audio_last_attempt = time.monotonic()
-        self._close_streams()
-        if self._audio_close_failed:
-            raise RuntimeError(i18n.tr('audio_close_failed', self.lang))
+        self._audio_generation = getattr(self, '_audio_generation', 0) + 1
         self.audio_telemetry = AudioTelemetry()
         self.audio_cue_telemetry = AudioTelemetry()
         self.diagnostic_original = None
@@ -2861,7 +2883,7 @@ class Window(QMainWindow):
                     try:
                         streams[role] = self._open_stream(
                             device, extra, channels=channels,
-                            callback=callback)
+                            callback=callback, role=role)
                     except Exception as error:
                         record['error'] = str(error)
                         attempt_records.append(record)
@@ -2869,16 +2891,29 @@ class Window(QMainWindow):
                             first_error = error
                         plan_ok = False
                         break
-                    record['ok'] = True
                     record['sample_rate'] = getattr(
                         streams[role], 'samplerate', None)
                     record['blocksize'] = getattr(
                         streams[role], 'blocksize', None)
                     attempt_records.append(record)
                 if plan_ok:
+                    for record in attempt_records:
+                        stream = streams[record['role']]
+                        def start(endpoint=stream):
+                            endpoint._mixable_start_attempted = True
+                            endpoint.start()
+                        try:
+                            self.device_journal.run('audio.start', start, **stream._mixable_identity)
+                            record['ok'] = True
+                        except Exception as error:
+                            record['error'] = str(error)
+                            first_error = error
+                            plan_ok = False
+                            break
+                if plan_ok:
                     opened = (plan, streams, exclusive)
                     break
-                for role, stream in streams.items():
+                for role, stream in reversed(streams.items()):
                     self._release_stream(stream, role)
             if opened is not None:
                 break
@@ -3015,7 +3050,11 @@ class Window(QMainWindow):
         stream = self.stream
         return dict(
             connected=stream is not None,
-            reconnect_blocked=self._audio_close_failed,
+            reconnect_blocked=(self._audio_close_failed or self.midi._faulted
+                               or self.device_journal.failure is not None),
+            device_log_failure=self.device_journal.failure,
+            midi_connected=self.midi.connected,
+            midi_feedback=self.midi._out_port is not None,
             device=self.audio_device_name, hostapi=self.hostapi_name,
             mode='original' if original is not None else 'dj',
             internal_rate=RATE,
@@ -4505,6 +4544,9 @@ class Window(QMainWindow):
         if getattr(self, '_close_complete', False):
             event.accept()
             return
+        if self._closing or self._audio_busy or self.midi._connecting:
+            event.ignore()
+            return
         self._closing = True
         self.timer.stop()
         if getattr(self, 'led_timer', None) is not None:
@@ -4512,13 +4554,13 @@ class Window(QMainWindow):
         if self.audio_diagnostic_dialog is not None:
             self.audio_diagnostic_dialog.close()
         self.midi.close()
-        self.pool.shutdown(wait=True)
         # Pass 39: a take still running ends with the window —
         # the file is finalised and the rec_stop is journalled
         # before the drain below.
         if self._recording:
             self._stop_recording(show_dialog=False)
         self._close_streams()
+        self.pool.shutdown(wait=True)
         # Apply the final controls/rec_stop only after the stream is confirmed
         # closed. An uncertain in-flight callback may still own engine state.
         if not self._audio_close_failed:
@@ -4637,12 +4679,12 @@ if __name__ == '__main__':
         app_font.setFamily(DOT_FONT_FAMILY)
         app.setFont(app_font)
     app.setStyleSheet(STYLE)
-    smoke_mode = len(sys.argv)>2 and sys.argv[1] in ('--smoke-test','--audio-smoke-test')
+    smoke_mode = len(sys.argv)>2 and sys.argv[1]=='--smoke-test'
     window = Window()
     window.show()
     if smoke_mode:
         from smoke import schedule
-        schedule(app,window,sys.argv[2],sys.argv[1]=='--audio-smoke-test')
+        schedule(app, window, sys.argv[2], hardware=False)
     else:
         for i,path in enumerate(sys.argv[1:3]): window.load(i,path)
     sys.exit(app.exec())

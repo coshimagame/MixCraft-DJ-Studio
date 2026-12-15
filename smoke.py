@@ -1,4 +1,4 @@
-"""Native app integration check, runs with real output or CI silent rendering."""
+"""Native app integration check, isolated offline rendering only."""
 import json
 from pathlib import Path
 from PySide6.QtCore import QTimer
@@ -6,22 +6,9 @@ from engine import RATE, load_track
 from make_demo import create
 from startup_guard import snapshot as device_access_snapshot
 
-def _audio_inventory():
-    """Pass 23 evidence: which host APIs the (possibly packaged)
-    PortAudio build exposes, and which output devices it sees —
-    this is how we learn whether ASIO exists in the shipped
-    binary at all. Best-effort: any failure records the error."""
-    try:
-        import sounddevice as sd
-        hosts=sd.query_hostapis()
-        return dict(hostapis=[h['name'] for h in hosts],
-            outputs=[dict(name=d['name'],hostapi=hosts[d['hostapi']]['name'],
-                channels=d['max_output_channels'])
-                for d in sd.query_devices() if d['max_output_channels']>=1])
-    except Exception as e:
-        return dict(error=str(e))
-
 def schedule(app,window,directory,hardware):
+    if hardware:
+        raise RuntimeError('Hardware smoke test suspended; no automatic device connections.')
     directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
     create(directory/'demo')
     tracks=sorted((directory/'demo').glob('*.wav'))
@@ -31,17 +18,13 @@ def schedule(app,window,directory,hardware):
     window.decks[0].controls['filter'].setValue(65)
     window.decks[1].controls['eq_high'].setValue(40)
     window.decks[1].controls['filter'].setValue(35)
-    if hardware:
-        window.start_audio()
-        window.midi.connect()
-    if not hardware: window.engine.render(512)
+    window.engine.render(512)
     window.engine.command('play',0,True)
     window.engine.command('play',1,True)
     def finish():
-        if not hardware:
-            for _ in range(200): window.engine.render(512)
+        for _ in range(200): window.engine.render(512)
         window.tick()
-        result=dict(audio_inventory=_audio_inventory() if hardware else {'not_initialized': True},
+        result=dict(audio_inventory={'not_initialized': True},
             audio_device=getattr(window,'audio_device_name',''),
             midi_available=bool(getattr(window,'midi',None) and window.midi.available),
             frames=window.engine.frame,peak=window.engine.peak,
@@ -57,13 +40,12 @@ def schedule(app,window,directory,hardware):
         window.grab().save(str(directory/'screenshot.png'))
         window.journal.drain(window.engine)
         window.journal.export(directory/'events.json')
-        success=all(p>0 for p in result['positions']) and result['peak']>0 and (not hardware or result['stream_active'])
+        success=all(p>0 for p in result['positions']) and result['peak']>0 and not result['stream_active']
         window.close()
         # Check again after close: a teardown-time import must also fail CI.
         result['device_access'] = device_access_snapshot()
-        if not hardware:
-            access = result['device_access']
-            success = success and access['active'] and not access['blocked_attempts'] and not access['loaded_modules']
+        access = result['device_access']
+        success = success and access['active'] and not access['blocked_attempts'] and not access['loaded_modules']
         (directory/'smoke.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         app.exit(0 if success else 1)
-    QTimer.singleShot(4000 if hardware else 300,finish)
+    QTimer.singleShot(300,finish)

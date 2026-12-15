@@ -57,7 +57,7 @@ import time
 from collections import deque
 
 from engine import RATE
-from device_journal import DeviceCleanupError
+from device_journal import DeviceCleanupError, DeviceJournalError
 
 SCAN_INTERVAL = 3.0          # seconds between connection retries
 # Pass 28 (user report 2026-11-28: 「タンテの解像度をもっとあげて」):
@@ -272,6 +272,7 @@ class MidiController:
         self._faulted = False
         self._generation = 0
         self._failed_ports = []
+        self._port_names = {}
         self.connected = False
         self._in_port = None
         self._out_port = None
@@ -320,7 +321,12 @@ class MidiController:
     def connect(self):
         """One explicit connection attempt; a timer never calls this method."""
         if (self._closed or self._faulted or self._connecting or self.connected
-                or getattr(self.window, '_closing', False)):
+                or getattr(self.window, '_closing', False)
+                or getattr(self.window, '_audio_busy', False)
+                or getattr(self.window, '_audio_close_failed', False)
+                or getattr(self.window, '_recording', False)
+                or getattr(self.window, '_diagnostic_busy', False)
+                or (self.journal is not None and self.journal.failure is not None)):
             return
         self._connecting = True
         self._generation += 1
@@ -353,19 +359,21 @@ class MidiController:
             # engine command queue (thread-safe); GUI gestures
             # queue for Window.tick. A stale generation (after
             # disconnect/reconnect) drops everything.
-            if not self._closed and generation == self._generation:
+            if self.connected and not self._closed and generation == self._generation:
                 self.route(message, generation)
+        self._port_names['input'] = name
         self._in_port = self._call('midi.open_input',
             lambda: self.backend.open_input(name, receive),
             cleanup=lambda port: port.close(), port=name)
         out_name = _find_ddj(self._call('midi.enumerate_outputs', self.backend.output_names))
         self._out_port = None
         if out_name is not None:
+            self._port_names['output'] = out_name
             try:
                 self._out_port = self._call('midi.open_output',
                     lambda: self.backend.open_output(out_name),
                     cleanup=lambda port: port.close(), port=out_name)
-            except DeviceCleanupError:
+            except (DeviceCleanupError, DeviceJournalError):
                 raise
             except Exception:
                 self._out_port = None
@@ -377,6 +385,10 @@ class MidiController:
     def _announce(self, connected):
         import i18n
         key = 'midi_connected' if connected else 'midi_disconnected'
+        if connected and self._out_port is None:
+            key = 'midi_no_feedback'
+        if self._faulted:
+            key = 'audio_close_failed'
         self.window._status_fn = lambda lang, k=key: i18n.tr(k, lang)
         self.window._apply_status()
 
@@ -387,11 +399,16 @@ class MidiController:
         for role, port in (('input', self._in_port), ('output', self._out_port)):
             try:
                 if port is not None:
-                    self._call('midi.close_' + role, port.close)
+                    if self.journal is None:
+                        port.close()
+                    else:
+                        self.journal.release('midi.close_' + role, port.close,
+                                             port=self._port_names.get(role))
             except Exception:
                 self._faulted = True  # uncertain close: no further open in this session
                 self._failed_ports.append(port)
         self._in_port = self._out_port = None
+        self._port_names.clear()
         self._queue.clear()
         self._led_cache.clear()
         if was_connected and not self._closed:

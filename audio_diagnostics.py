@@ -95,6 +95,7 @@ class DeviceCallback:
 
     def _retired(self):
         return (getattr(self.owner, '_closing', False)
+                or getattr(self.owner, '_audio_starting', False)
                 or getattr(self.owner, '_audio_close_failed', False)
                 or self.generation != getattr(self.owner, '_audio_generation', 0))
 

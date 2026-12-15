@@ -258,6 +258,9 @@ STRINGS = {
     "apply": {"en": "CONNECT AUDIO", "jp": "音声を接続"},
     "audio_disconnected": {"en": "Audio disconnected — connect explicitly in settings", "jp": "音声は未接続です。設定から手動で接続してください"},
     "audio_close_failed": {"en": "Device teardown failed. Further connections are blocked in this session.", "jp": "機器の終了処理に失敗しました。このセッションでは再接続を停止します。"},
+    "device_log_failed": {"en": "Device log failed. New connections and scans are blocked for this session.", "jp": "機器ログの保存に失敗しました。このセッションでは新しい接続・検索を停止します。"},
+    "audio_disconnect_first": {"en": "Disconnect audio in settings before scanning or reconnecting.", "jp": "再検索・再接続の前に設定で音声を切断してください。"},
+    "midi_no_feedback": {"en": "DDJ-RB input only — LED feedback unavailable", "jp": "DDJ-RB入力のみ接続・LED出力なし"},
     "audio_stop_first": {"en": "Stop recording / original audition before changing the output.", "jp": "出力を変更する前に録音・原音試聴を停止してください。"},
     # --- set list / mix timer ---------------------------------------
     "setlist_caption": {"en": "SET LIST", "jp": "セットリスト"},

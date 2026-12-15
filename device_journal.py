@@ -6,6 +6,10 @@ import uuid
 from pathlib import Path
 
 
+class DeviceJournalError(OSError):
+    """A lifecycle record could not be persisted. No more acquisitions."""
+
+
 class DeviceCleanupError(RuntimeError):
     def __init__(self, resource, error):
         super().__init__('Device cleanup failed after journal write failure: ' + str(error))
@@ -14,6 +18,7 @@ class DeviceCleanupError(RuntimeError):
 
 class DeviceJournal:
     def __init__(self, directory):
+        self.failure = None
         self.directory = directory  # callable permits test/profile redirection
 
     def write(self, operation, phase, token, **details):
@@ -28,28 +33,50 @@ class DeviceJournal:
             file.flush()
             os.fsync(file.fileno())
 
-    def run(self, operation, callback, *, cleanup=None, **details):
-        """Persist intent before touching a driver. Never retry the callback.
+    def _record(self, operation, phase, token, details):
+        try:
+            self.write(operation, phase, token, **details)
+        except Exception as error:
+            if self.failure is None:
+                self.failure = f'{operation}/{phase}: {error}'
+            raise DeviceJournalError(self.failure) from error
 
-        Factory calls provide cleanup so a failed completion write cannot lose
-        the newly acquired resource. Stop/close are separate calls at the owner.
-        """
+    def _best_effort(self, operation, phase, token, details):
+        try:
+            self._record(operation, phase, token, details)
+        except DeviceJournalError:
+            # The fault stays latched even if the next write succeeds.
+            pass
+
+    def release(self, operation, callback, **details):
+        """Only for stop/close of owned resources. A full disk cannot skip teardown."""
         token = uuid.uuid4().hex
-        self.write(operation, 'begin', token, **details)
+        self._best_effort(operation, 'begin', token, details)
+        try:
+            callback()
+        except Exception as error:
+            self._best_effort(operation, 'error', token, dict(details, error=str(error)))
+            raise
+        self._best_effort(operation, 'complete', token, details)
+
+    def run(self, operation, callback, *, cleanup=None, **details):
+        """Record intent before acquisition. Never retry, including after log failure."""
+        if self.failure is not None:
+            raise DeviceJournalError(self.failure)
+        token = uuid.uuid4().hex
+        self._record(operation, 'begin', token, details)
         try:
             result = callback()
         except Exception as error:
-            try:
-                self.write(operation, 'error', token, error=str(error), **details)
-            except OSError:
-                pass
+            self._record(operation, 'error', token, dict(details, error=str(error)))
             raise
         try:
-            self.write(operation, 'complete', token, **details)
-        except OSError:
+            self._record(operation, 'complete', token, details)
+        except DeviceJournalError:
             if cleanup is not None:
                 try:
-                    cleanup(result)
+                    self.release(operation + '.rollback_close', lambda: cleanup(result),
+                                 parent_token=token, **details)
                 except Exception as error:
                     raise DeviceCleanupError(result, error) from error
             raise
