@@ -155,6 +155,28 @@ class JournalChecks(unittest.TestCase):
         with self.assertRaises(DeviceJournalError):
             journal.run('midi.open', lambda: self.fail('retried on another backend'))
 
+    def test_failed_release_and_rollback_preserve_first_operation_error(self):
+        for rollback in (False, True):
+            journal = DeviceJournal('unused')
+            def write(operation, phase, token, **kwargs):
+                if phase in ('complete', 'error'):
+                    raise OSError('disk full')
+            journal.write = write
+            def fail_close(*args):
+                raise OSError('first close failed')
+            if rollback:
+                with self.assertRaises(DeviceCleanupError):
+                    journal.run('audio.open', lambda: object(), cleanup=fail_close)
+                operation = 'audio.open.rollback_close'
+            else:
+                with self.assertRaises(OSError):
+                    journal.release('audio.close', fail_close)
+                operation = 'audio.close'
+            self.assertIn('disk full', journal.failure)
+            with self.assertRaises(ValueError):
+                journal.release('midi.close', lambda: int('other failure'))
+            self.assertEqual(journal.operation_error, operation + ': first close failed')
+
     def test_failed_intent_write_prevents_driver_call(self):
         journal = DeviceJournal('unused')
         def fail(*args, **kwargs):

@@ -368,6 +368,10 @@ STRINGS = {
               "このファイルをチャットに添付してください。\n\n"
               "{summary}",
     },
+    "diag_unsaved": {
+        "en": "The latest audio report could not be saved. No older report was copied. See Audio diagnostics for the current error.",
+        "jp": "最新の診断を保存できなかったため、古い記録のコピーを中止しました。音声設定・診断で現在のエラーを確認してください。"
+    },
     "diag_missing": {
         "en": "There is no diagnostics file yet — no audio open "
               "attempt has been recorded. Press Apply once, then "

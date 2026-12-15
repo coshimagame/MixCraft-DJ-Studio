@@ -57,6 +57,8 @@ class DeviceJournal:
             callback()
         except Exception as error:
             self._best_effort(operation, 'error', token, dict(details, error=str(error)))
+            if self.failure is not None and self.operation_error is None:
+                self.operation_error = f'{operation}: {error}'
             raise
         self._best_effort(operation, 'complete', token, details)
 

@@ -228,3 +228,59 @@ def test_double_failure_reaches_status_and_diagnostics(rig):
     assert 'disk full' in report['device_log_failure']
     assert report['reconnect_blocked']
     assert events == [('open', 0), ('open', 1), ('close', 0)]
+
+
+@pytest.mark.parametrize('failure', ['write', 'raised'])
+def test_master_latency_and_report_failure_keep_original_error(rig, monkeypatch, failure):
+    window, fake, events = rig
+    factory = fake.OutputStream
+    report_file = window.data_dir / app.AUDIO_DIAG_FILENAME
+    report_file.parent.mkdir(exist_ok=True, parents=True)
+    report_file.write_text('{"outcome": "opened"}', encoding='utf-8')
+    saved = []
+
+    class BadLatency(SimpleNamespace):
+        @property
+        def latency(self):
+            raise OSError('master latency unavailable')
+
+    def open_endpoint(device, **settings):
+        stream = factory(device=device, **settings)
+        return BadLatency(**vars(stream)) if device == 0 else stream
+
+    fake.OutputStream = open_endpoint
+    if failure == 'raised':
+        def fail_save(directory, diag):
+            saved.append(diag['outcome'])
+            raise OSError('injected save failure')
+        monkeypatch.setattr(app, 'save_audio_diagnostics', fail_save)
+    else:
+        write = app.Path.write_text
+        def fail_write(path, text, *args, **kwargs):
+            if path == report_file:
+                saved.append(json.loads(text)['outcome'])
+                raise OSError('injected save failure')
+            return write(path, text, *args, **kwargs)
+        monkeypatch.setattr(app.Path, 'write_text', fail_write)
+
+    window.start_audio()
+    assert not window._audio_starting and not window._audio_busy
+    assert window.stream is window.cue_stream is None
+    assert not window._cue_live and window.engine.frame == 0
+    assert all(np.all(block == 0) for block in fake.blocks)
+    assert saved == ['silent']
+    assert 'master latency unavailable' in window.status.text()
+    snapshot = window.audio_diagnostic_snapshot()
+    assert snapshot['startup_error'] == 'master latency unavailable'
+    assert snapshot['diagnostic_save_error'] == 'injected save failure'
+    assert snapshot['device_log_failure'] is None
+    monkeypatch.setattr(app, 'copy_audio_diagnostics',
+                        lambda *args: pytest.fail('stale report copied'))
+    messages = []
+    monkeypatch.setattr(app.QMessageBox, 'information',
+                        lambda parent, title, msg: messages.append(msg))
+    window.export_diagnostics()
+    assert messages == [app.i18n.tr('diag_unsaved', window.lang)]
+    window.disconnect_audio()
+    assert events == [('open', 0), ('open', 1), ('start', 0), ('start', 1),
+                      ('stop', 1), ('close', 1), ('stop', 0), ('close', 0)]
