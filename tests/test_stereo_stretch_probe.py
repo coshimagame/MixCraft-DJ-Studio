@@ -13,6 +13,13 @@ from engine import RATE, STRETCH_WINDOW, STRETCH_HOP, _TimeStretcher
 from tools import measure_engine_stages as mes
 
 
+class MeanOnly(_TimeStretcher):
+    """Keep the #20 control arm on its original, unconditional mono search."""
+    @staticmethod
+    def _use_side(mid, stereo):
+        return False
+
+
 class LinkedStereo(_TimeStretcher):
     """Experimental shared lag: sum L/R correlations without cross-terms."""
     def _place_window(self, audio, rate, loop):
@@ -91,7 +98,7 @@ def test_linked_stereo_comparison():
         audio.flags.writeable = False
         for rate in (.92, .95, 1.05, 1.08):
             stage = dict(rate=rate, key_lock=True, cmds=[])
-            for mode, reader in [('mean', _TimeStretcher), ('stereo', LinkedStereo)]:
+            for mode, reader in [('mean', MeanOnly), ('stereo', LinkedStereo)]:
                 for tol in (512, 1200):
                     with patch.object(engine, '_TimeStretcher', reader), \
                             patch.object(engine, 'STRETCH_TOL', tol):

@@ -523,6 +523,13 @@ class _TimeStretcher:
             out[valid] = audio[idx[valid]]
         return out
 
+    @staticmethod
+    def _use_side(mid, stereo):
+        # A silent mid can hide a strong stereo signal. Decide on the
+        # weighted overlap, before dividing out the shared Hann envelope.
+        peak = max(stereo.max(), -stereo.min())
+        return peak > 1e-9 and max(mid.max(), -mid.min()) * 32 <= peak
+
     def _place_window(self, audio, rate, loop):
         W, HOP, TOL = STRETCH_WINDOW, STRETCH_HOP, STRETCH_TOL
         overlap = W - HOP
@@ -537,11 +544,18 @@ class _TimeStretcher:
             env = self.env[self.synth:self.synth + overlap]
             seg = self.out[self.synth:self.synth + overlap]
             ok = env > 1e-4
-            if np.any(ok):
-                ref[ok] = seg.mean(axis=1)[ok] / env[ok]
+            mid = (seg[:, 0] + seg[:, 1]) * .5
+            side = self._use_side(mid, seg)
+            if side:
+                mid = (seg[:, 0] - seg[:, 1]) * .5
+            np.divide(mid, env, out=ref, where=ok)
             if np.max(np.abs(ref)) > 1e-9:
-                cand = self._source(audio, int(round(nominal)) - TOL,
-                                    overlap + 2 * TOL, loop).mean(axis=1)
+                pair = self._source(audio, int(round(nominal)) - TOL,
+                                    overlap + 2 * TOL, loop)
+                # Only the search signal changes. Both channels still use
+                # one lag and the original stereo samples below.
+                cand = ((pair[:, 0] - pair[:, 1]) if side else
+                        (pair[:, 0] + pair[:, 1])) * .5
                 scores = correlate(cand, ref, mode='valid', method='fft')
                 squared = cand * cand
                 cumulative = np.empty(len(cand) + 1, dtype=np.float64)
@@ -579,6 +593,8 @@ class _TimeStretcher:
 
     def continuation(self):
         """Peek into existing overlap; no correlation or cursor advance."""
+        if not self.primed:
+            return np.zeros((SMOOTH_FRAMES, 2), dtype=np.float64)
         sl = slice(self.head, self.head + SMOOTH_FRAMES)
         # A primed reader always has at least WINDOW - HOP buffered frames.
         return self.out[sl] / self.env[sl, None]
