@@ -64,6 +64,15 @@ class AudioTelemetry:
         self.last_frames = self.min_frames = self.max_frames = 0
         self.rate = 0
         self.timings = np.zeros(2048, dtype=np.float64)
+        # Slow-callback event ring (preallocated; the callback only
+        # writes four floats when elapsed exceeds the threshold, so
+        # ordinary blocks cost one comparison). Columns: seconds
+        # since the first callback, elapsed seconds, frames,
+        # status-present flag. This lets a re-measurement tell whether
+        # spikes line up with a GUI timer period.
+        self.slow_events = np.zeros((512, 4), dtype=np.float64)
+        self.slow_count = 0
+        self.first_start = None
         self.last_error = ''
         self.previous_start = None
         self.previous_frames = 0
@@ -71,7 +80,20 @@ class AudioTelemetry:
 
     def snapshot(self):
         n = min(self.count, len(self.timings))
+        kept = min(self.slow_count, len(self.slow_events))
+        if self.slow_count <= len(self.slow_events):
+            rows = self.slow_events[:kept]
+        else:
+            start = self.slow_count % len(self.slow_events)
+            rows = np.concatenate((self.slow_events[start:],
+                                   self.slow_events[:start]))
+        slow = [dict(at_seconds=float(row[0]),
+                     elapsed_ms=float(row[1] * 1000),
+                     frames=int(row[2]), status=bool(row[3]))
+                for row in rows]
         return dict(callbacks=self.count, output_frames=self.frames,
+                    slow_callback_count=self.slow_count,
+                    slow_callback_events=slow,
                     output_rate=self.rate, last_buffer_frames=self.last_frames,
                     min_buffer_frames=self.min_frames, max_buffer_frames=self.max_frames,
                     callback_mean_ms=1000*self.seconds/max(1,self.count),
@@ -138,6 +160,15 @@ class DeviceCallback:
             out.fill(0)
             meter.quiesced += 1
         elapsed = time.perf_counter() - started
+        if meter.first_start is None:
+            meter.first_start = started
+        if elapsed > 0.002:
+            row = meter.slow_events[meter.slow_count % len(meter.slow_events)]
+            row[0] = started - meter.first_start
+            row[1] = elapsed
+            row[2] = frames
+            row[3] = 1.0 if status else 0.0
+            meter.slow_count += 1
         if meter.previous_start is not None:
             meter.max_start_gap_seconds = max(meter.max_start_gap_seconds,
                 started-meter.previous_start-meter.previous_frames/self.rate)

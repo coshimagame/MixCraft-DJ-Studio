@@ -1518,11 +1518,19 @@ class Journal:
         self.history = []
 
     def drain(self, engine):
+        wrote = False
         while not engine.events.empty():
             event = engine.events.get()
             self.history.append(event)
             self.file.write(json.dumps(event, ensure_ascii=False, default=str)+'\n')
-        self.file.flush()
+            wrote = True
+        # Flush only after writing. Durability is unchanged: events
+        # reach the OS in the same drain that wrote them, exactly as
+        # before; the old unconditional flush (25x/s from the GUI
+        # tick) only pushed an empty buffer. A crash still loses at
+        # most the events not yet drained, as before.
+        if wrote:
+            self.file.flush()
 
     def export(self, path):
         Path(path).write_text(json.dumps(dict(schema=1, sample_rate=RATE, events=self.history), ensure_ascii=False, indent=2, default=str), encoding='utf-8')

@@ -1,5 +1,6 @@
 """On-demand audio settings/diagnostics; decoding stays on the worker pool."""
 import json
+import time
 import i18n
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
@@ -86,6 +87,14 @@ class AudioDiagnosticDialog(QDialog):
         save = QPushButton(self.trtext('Save diagnostic JSON', '診断JSONを保存'))
         save.clicked.connect(self.save_report)
         layout.addWidget(save)
+        # The 250 ms tick refreshes only the summary line. The full
+        # JSON details are re-rendered at most once per second and
+        # only when the text changed: re-setting several KB of text
+        # four times a second held the GIL in Qt layout work and is
+        # the prime suspect for the steady-state callback deadline
+        # misses measured on the real machine (2026-12-15 stage B).
+        self._details_text = None
+        self._details_updated_at = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(250)
@@ -174,7 +183,7 @@ class AudioDiagnosticDialog(QDialog):
             self.message.setText(self.trtext('Original audition finished. DJ playback remains paused.', '原音試聴が終了しました。DJ再生は一時停止のままです。'))
         report = self.owner.audio_diagnostic_snapshot()
         meter = report['telemetry']
-        self.summary.setText(self.trtext(
+        summary = self.trtext(
             '{device} / {host}\nOutput: {rate} Hz | Actual block: {frames} frames\n'
             'Callback p99/max: {p99:.2f}/{maximum:.2f} ms | Deadline misses: {late} | Underruns: {under}\n'
             'Driver-reported latency is not measured physical latency. Zero underruns alone does not prove clean audio.',
@@ -184,11 +193,30 @@ class AudioDiagnosticDialog(QDialog):
         ).format(device=report['device'],host=report['hostapi'],rate=report['output_rate'],
                  frames=meter['last_buffer_frames'],p99=meter['callback_p99_ms'],
                  maximum=meter['callback_max_ms'],late=meter['deadline_misses'],
-                 under=meter['output_underflows']))
+                 under=meter['output_underflows'])
+        if summary != self.summary.text():
+            self.summary.setText(summary)
+        self._maybe_update_details(report)
+
+    def _maybe_update_details(self, report, now=None):
+        """Re-render the JSON details at most once per second and
+        only when changed. Returns True when the text was reset.
+        The save button always writes a fresh snapshot, so a stale
+        on-screen copy never reaches the saved file."""
+        now = time.monotonic() if now is None else now
+        if (self._details_updated_at is not None
+                and now - self._details_updated_at < 1.0):
+            return False
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+        self._details_updated_at = now
+        if text == self._details_text:
+            return False
+        self._details_text = text
         # Preserve scroll position while refreshing measurements.
         scroll = self.details.verticalScrollBar().value()
-        self.details.setPlainText(json.dumps(report, ensure_ascii=False, indent=2))
+        self.details.setPlainText(text)
         self.details.verticalScrollBar().setValue(scroll)
+        return True
 
     def save_report(self):
         path, _ = QFileDialog.getSaveFileName(self, self.trtext('Save diagnostics', '診断を保存'),

@@ -3693,9 +3693,13 @@ class Window(QMainWindow):
     def refresh_mix_timer(self):
         # Pass 16: elapsed only — no remaining / over-target readout.
         elapsed = self.mix_timer['elapsed']
-        self.mix_elapsed.setText(f'MIX {format_mix_clock(elapsed)}')
-        self.mix_toggle.setText(
-            i18n.tr('stop' if self.mix_timer['running'] else 'start', self.lang))
+        mix_text = f'MIX {format_mix_clock(elapsed)}'
+        if self.mix_elapsed.text() != mix_text:
+            self.mix_elapsed.setText(mix_text)
+        toggle_text = i18n.tr(
+            'stop' if self.mix_timer['running'] else 'start', self.lang)
+        if self.mix_toggle.text() != toggle_text:
+            self.mix_toggle.setText(toggle_text)
     def refresh_set_bpm_dial(self):
         """Feed the centre SET BPM dial: the loaded set list's set
         BPM wins (the set runs at that fixed tempo); without a set
@@ -4460,7 +4464,9 @@ class Window(QMainWindow):
                     or widget.wave.track is not d['track']):
                 widget.wave.position = d['position']
                 widget.wave.update()
-            widget.play.setText(i18n.tr('pause' if d['playing'] else 'play', self.lang))
+            play_text = i18n.tr('pause' if d['playing'] else 'play', self.lang)
+            if widget.play.text() != play_text:
+                widget.play.setText(play_text)
             def clock(s):
                 s = max(0.0, s)
                 return f'{int(s)//60:02}:{s%60:04.1f}'
@@ -4474,9 +4480,11 @@ class Window(QMainWindow):
             elapsed = d['position'] / RATE
             if d['track'] is not None:
                 remaining = max(0.0, len(d['track'].audio) / RATE - elapsed)
-                widget.clock.setText(f'-{clock(remaining)}  {clock(elapsed)}')
+                clock_text = f'-{clock(remaining)}  {clock(elapsed)}'
             else:
-                widget.clock.setText(clock(elapsed))
+                clock_text = clock(elapsed)
+            if widget.clock.text() != clock_text:
+                widget.clock.setText(clock_text)
         # Pass 35: the AUTO SYNC chip follows the engine's mode
         # — a SYNC pad press may have switched it off.
         if self.auto_sync_chip.isChecked() != self.engine.auto_sync:
