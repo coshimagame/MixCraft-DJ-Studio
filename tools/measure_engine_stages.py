@@ -457,7 +457,7 @@ def measure_sync(signals, frames=RATE * 2):
     out['engage']['slave_thd_n_db_at_440'] = thd_n_db(y3[RATE // 2:, 0],
                                                       440.0)
     # Phase lock under a post-sync tempo perturbation (+2% slave):
-    # corrections are uncrossfaded seeks; count them and their jumps.
+    # count corrections and measure jumps both at and after the splice.
     e = Engine()
     e.auto_sync = False
     e.command('load', 0, make_track(sine, 120.0, 0, 0.9))

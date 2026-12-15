@@ -10,6 +10,24 @@ from engine import _OnePole, _TimeStretcher, STRETCH_WINDOW, STRETCH_HOP
 from reference_wsola import ReferenceTimeStretcher
 
 
+class CorrectedOnsetReference(ReferenceTimeStretcher):
+    """Keep the frozen oracle, replacing only its seven known erased frames."""
+
+    def reset(self, position):
+        super().reset(position)
+        self.start = int(round(position))
+        self.emitted = 0
+
+    def read(self, audio, rate, frames, loop):
+        result = super().read(audio, rate, frames, loop)
+        n = min(frames, 7 - self.emitted)
+        if n > 0:
+            np.testing.assert_array_equal(result[:n], 0)
+            result[:n] = self._source(audio, self.start + self.emitted, n, loop)
+        self.emitted += frames
+        return result
+
+
 def signal(kind, n=100000):
     t = np.arange(n) / 48000
     if kind == 'silence':
@@ -39,7 +57,7 @@ def signal(kind, n=100000):
 @pytest.mark.parametrize('rate', [.85, 1.05, 1.18])
 def test_stretch_matches_frozen_reference_across_boundaries(kind, rate):
     audio = signal(kind)
-    actual, reference = _TimeStretcher(), ReferenceTimeStretcher()
+    actual, reference = _TimeStretcher(), CorrectedOnsetReference()
     for size in [0, 1, 7, 256, 557, 16383, 20000, 63, 17000, 20000]:
         result = actual.read(audio, rate, size, None)
         expected = reference.read(audio, rate, size, None)
@@ -51,7 +69,7 @@ def test_stretch_matches_frozen_reference_across_boundaries(kind, rate):
 
 def test_stretch_rate_changes_loop_and_seek_preserve_reference():
     audio = signal('noise', 12000)
-    actual, reference = _TimeStretcher(), ReferenceTimeStretcher()
+    actual, reference = _TimeStretcher(), CorrectedOnsetReference()
     for position, loop in [(0, None), (11000, None), (500, (200, 1400)), (11900, None)]:
         actual.reset(position)
         reference.reset(position)
@@ -140,7 +158,7 @@ def test_two_decks_controls_cue_and_event_timestamps_match_reference(monkeypatch
             events.append(eng.events.get())
         return np.concatenate(master), np.concatenate(headphones), events
     current = render()
-    monkeypatch.setattr(engine, '_TimeStretcher', ReferenceTimeStretcher)
+    monkeypatch.setattr(engine, '_TimeStretcher', CorrectedOnsetReference)
     monkeypatch.setattr(engine, '_OnePole', ReferenceOnePole)
     baseline = render()
     np.testing.assert_allclose(current[0], baseline[0], atol=2e-7, rtol=0)

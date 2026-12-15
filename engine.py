@@ -467,6 +467,9 @@ class _OnePole:
 STRETCH_WINDOW = 2048
 STRETCH_HOP = 512
 STRETCH_TOL = 512
+# Complementary weights preserve the level of correlated material. Only
+# path switches and automatic sync corrections use this short splice.
+_SPLICE = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, SMOOTH_FRAMES)))[:, None]
 
 class _TimeStretcher:
     """Incremental WSOLA state for one deck (pass 33).
@@ -564,9 +567,21 @@ class _TimeStretcher:
         end = self.synth + W
         self.out[self.synth:end] += src * self.win[:, None]
         self.env[self.synth:end] += self.win
+        if not self.primed:
+            # No earlier window overlaps the first hop. A Hann fade here
+            # needlessly erases seven samples below the division threshold.
+            # The next correlation starts at HOP and is unchanged.
+            self.out[:HOP] = src[:HOP]
+            self.env[:HOP] = 1.0
         self.ana = nominal + HOP * rate
         self.synth += HOP
         self.primed = True
+
+    def continuation(self):
+        """Peek into existing overlap; no correlation or cursor advance."""
+        sl = slice(self.head, self.head + SMOOTH_FRAMES)
+        # A primed reader always has at least WINDOW - HOP buffered frames.
+        return self.out[sl] / self.env[sl, None]
 
     def read(self, audio, rate, frames, loop):
         """`frames` pitch-preserved output frames. Source is
@@ -610,6 +625,7 @@ def _new_deck():
                 sync_bar=None,
                 key_lock=True, cue_preview=False, cue_held=False,
                 nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
+                _read_end=None, _read_rate=1.0, _splice=None, _sync_move=False,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
 
 # Pass 26 (REAL SYNC): phase alignment constants. The lock corrects
@@ -847,6 +863,7 @@ class Engine:
             d['sync_bar'] = known
         new_pos = float(np.clip(new_pos, 0, len(d['track'].audio)))
         if new_pos != d['position']:
+            d['_sync_move'] = True
             d['position'] = new_pos
             extra_events.append(('sync_align', index, int(round(new_pos))))
         d['sync_mode'] = 'phase'
@@ -917,6 +934,7 @@ class Engine:
                 new_pos = float(np.clip(d['position'] + shift, 0,
                                         len(d['track'].audio)))
                 if new_pos != d['position']:
+                    d['_sync_move'] = True
                     d['position'] = new_pos
                     self.events.put(dict(
                         frame=self.frame, sample_rate=RATE,
@@ -982,6 +1000,7 @@ class Engine:
                         if d['position'] >= len(d['track'].audio): d['position'] = 0
                         d['playing'] = bool(value)
                         if not value:
+                            self._clear_splice(d)
                             d['cue_preview'] = False
                             d['cue_held'] = False
                             d['nudge_bend'] = 0.0
@@ -989,6 +1008,7 @@ class Engine:
                             self._on_deck_start(index, extra_events)
             elif action == 'seek':
                 if d['track'] is not None:
+                    self._clear_splice(d)
                     d['position'] = self._snap(d, int(np.clip(value, 0, len(d['track'].audio))))
                     d['cue_preview'] = False
                     d['cue_held'] = False
@@ -1010,6 +1030,7 @@ class Engine:
                 # (seek / cue_set keep their snap — those are
                 # deliberate jumps).
                 if d['track'] is not None:
+                    self._clear_splice(d)
                     before = d['position']
                     d['position'] = float(np.clip(
                         d['position'] + float(value), 0,
@@ -1069,12 +1090,14 @@ class Engine:
                     if d.get('cue_preview'):
                         action, value = 'cue_press', d['cue']
                     elif d['playing']:
+                        self._clear_splice(d)
                         d['position'] = d['cue']
                         d['playing'] = False
                         d['cue_held'] = False
                         d['nudge_bend'] = 0.0
                         action, value = 'cue_jump', None
                     else:
+                        self._clear_splice(d)
                         d['position'] = d['cue']
                         d['playing'] = True
                         d['cue_preview'] = True
@@ -1083,6 +1106,7 @@ class Engine:
                         action, value = 'cue_preview_start', d['cue']
             elif action == 'cue_release':
                 if d['track'] is not None and d.get('cue_preview'):
+                    self._clear_splice(d)
                     d['position'] = d['cue']
                     d['playing'] = False
                     d['cue_preview'] = False
@@ -1094,6 +1118,7 @@ class Engine:
                     value = d['cue'] if d['track'] is not None else None
             elif action == 'cue_jump':
                 if d['track'] is not None:
+                    self._clear_splice(d)
                     d['position'] = d['cue']
                     # Pass 41 (rekordbox feel — the user's
                     # headline principle, 2026-11-28): the CUE
@@ -1113,6 +1138,7 @@ class Engine:
                     d['cue_preview'] = False
                     d['cue_held'] = False
                     d['nudge_bend'] = 0.0
+                    self._clear_splice(d)
                     d['position'] = d['hotcues'][int(value)]
                     # Pass 41: a hot cue FIRES — rekordbox starts
                     # playback from the hot cue on the press,
@@ -1132,12 +1158,9 @@ class Engine:
             elif action == 'loop_exit': d['loop_active'] = False
             elif action == 'quantize': d['quantize'] = bool(value)
             elif action == 'key_lock':
-                # Pass 33: pitch-preserving stretch on/off for
-                # this deck. The stretcher is dropped so the next
-                # read primes in the new mode at the live position
-                # — no smeared transition between the two paths.
+                # Keep the outgoing reader until the next audible block:
+                # several toggles can cancel each other in the same queue.
                 d['key_lock'] = bool(value)
-                d['_stretch'] = None
             elif action == 'tempo': d['rate'] = float(np.clip(value, 0.5, 2.0))
             elif action == 'sync':
                 if value:
@@ -1197,6 +1220,8 @@ class Engine:
                     source = 1 - target
                     duration = min(int(value * RATE), *(len(x['track'].audio) for x in self.decks))
                     self.preview = [0, duration, [{k: x[k] for k in ('position', 'playing', 'rate', 'sync', 'loop_active')} for x in self.decks], self.cross, target]
+                    for deck in self.decks:
+                        self._clear_splice(deck)
                     self.decks[source]['position'] = len(self.decks[source]['track'].audio)-duration
                     self.decks[target]['position'] = 0
                     for x in self.decks: x.update(playing=True, rate=1.0, sync=False, loop_active=False, cue_preview=False, cue_held=False, nudge_bend=0.0)
@@ -1217,6 +1242,7 @@ class Engine:
     def _restore_preview(self):
         if self.preview:
             for d, state in zip(self.decks, self.preview[2]):
+                self._clear_splice(d)
                 d.update(state)
             self.cross = self.preview[3]
             self._cur['cross'] = self.preview[3]
@@ -1225,6 +1251,8 @@ class Engine:
 
     def _process_deck(self, d, cur, block, frames):
         x = block.astype(np.float64)
+        if d['_splice'] is not None:
+            self._blend_splice(d, x)
         eq = [cur[k + '_arr'][:frames, None] for k in ('eq_low','eq_mid','eq_high')]
         # Keep crossover history warm even while the dry signal bypasses it.
         # Otherwise neutral first samples get processed or discarded solely
@@ -1307,6 +1335,39 @@ class Engine:
         st.expected = float(d['position'])
         return block
 
+    @staticmethod
+    def _clear_splice(d):
+        d['_read_end'] = d['_splice'] = None
+        d['_sync_move'] = False
+
+    @staticmethod
+    def _blend_splice(d, samples):
+        # samples is owned float64 storage, never a view of the track.
+        tail, offset = d['_splice']
+        n = min(len(samples), SMOOTH_FRAMES - offset)
+        weights = _SPLICE[offset:offset + n]
+        samples[:n] *= weights
+        samples[:n] += tail[offset:offset + n] * (1.0 - weights)
+        offset += n
+        d['_splice'] = None if offset == SMOOTH_FRAMES else (tail, offset)
+
+    def _begin_splice(self, d):
+        st = d['_stretch']
+        if st is not None:
+            tail = st.continuation()
+        else:
+            # Read ahead on a disposable cursor. Do not consume extra
+            # frames on the actual deck or write into a unity PCM slice.
+            shadow = d.copy()
+            shadow['position'] = d['_read_end']
+            old = self._read_deck_plain(shadow, SMOOTH_FRAMES, d['_read_rate'])
+            tail = np.zeros((SMOOTH_FRAMES, 2), np.float64)
+            tail[:len(old)] = old
+        if d['_splice'] is not None:
+            # Rapid switches continue the signal we were actually hearing.
+            self._blend_splice(d, tail)
+        d['_splice'] = (tail, 0)
+
     def _read_deck(self, d, frames, rate=None):
         # P0: unity-rate playback must not visit WSOLA. Its correlation
         # search can choose a different offset even without a tempo change
@@ -1321,9 +1382,27 @@ class Engine:
         # what a vinyl-style nudge does anyway. With the set
         # rate off unity the deck is already in WSOLA and the
         # bend rides through it pitch-preserved.
-        if d['key_lock'] and abs(d['rate'] - 1.0) > 1e-12:
-            return self._read_deck_stretched(d, frames, rate)
-        d['_stretch'] = None
+        stretched = d['key_lock'] and abs(d['rate'] - 1.0) > 1e-12
+        if not frames:
+            return np.empty((0, 2), np.float32)
+        if d['_read_end'] is not None:
+            moved = abs(d['position'] - d['_read_end']) > 1e-6
+            if moved and not d['_sync_move']:
+                self._clear_splice(d)
+            elif moved or stretched != (d['_stretch'] is not None):
+                self._begin_splice(d)
+        d['_sync_move'] = False
+        if stretched:
+            block = self._read_deck_stretched(d, frames, rate)
+        else:
+            d['_stretch'] = None
+            block = self._read_deck_plain(d, frames, rate)
+        d['_read_end'] = d['position']
+        d['_read_rate'] = rate
+        return block
+
+    @staticmethod
+    def _read_deck_plain(d, frames, rate):
         audio = d['track'].audio
         # A slice at integer unity position is already the exact PCM needed;
         # avoid indices, two gathers and float64 interpolation in every
@@ -1385,7 +1464,9 @@ class Engine:
             active_frames = frames
         master_arr = _smooth(self._cur, 'master', self.master, frames)
         for di, (d, gain) in enumerate(zip(self.decks, gains)):
-            if d['track'] is None or not d['playing']: continue
+            if d['track'] is None or not d['playing']:
+                self._clear_splice(d)
+                continue
             cur = self._deck_cur[di]
             for key in ('volume', 'gain', 'eq_low', 'eq_mid', 'eq_high', 'filter'):
                 cur[key + '_arr'] = _smooth(cur, key, d[key], frames)
@@ -1399,6 +1480,8 @@ class Engine:
                 if cue is not None and di in self.cue_decks:
                     cue[:n] += block * cur['gain_arr'][:n, None]
                 out[:n] += deck_mix*gain[:n]
+            if not d['playing']:
+                self._clear_splice(d)
         if cue is not None:
             cue[:] = _soft_limit(cue.astype('float32'))
         out = (out * master_arr[:, None]).astype('float32')
