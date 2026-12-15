@@ -1217,16 +1217,16 @@ def save_audio_diagnostics(data_dir, diag):
     the settings (pass 25): when the sound lands somewhere
     unexpected, this file says which devices were seen, which
     rung was picked and why each open failed — he can send it
-    instead of describing a status bar. A failed write changes
-    nothing."""
+    instead of describing a status bar. Return a write error for
+    diagnostics without changing audio availability."""
     try:
         target = Path(data_dir) / AUDIO_DIAG_FILENAME
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(diag, ensure_ascii=False,
                                      indent=2, default=str),
                           encoding='utf-8')
-    except OSError:
-        pass
+    except OSError as error:
+        return str(error) or type(error).__name__
 
 # ---------------------------------------------------------------------------
 # Pass 36: the diagnostics export. The pass-25 record above sat in
@@ -2580,7 +2580,9 @@ class Window(QMainWindow):
     def _apply_status(self):
         journal = getattr(self, 'device_journal', None)
         if journal is not None and journal.failure is not None:
-            self.status.setText(i18n.tr('device_log_failed', self.lang))
+            detail = journal.operation_error
+            self.status.setText(i18n.tr('device_log_failed', self.lang)
+                                + (' • ' + detail if detail else ''))
         else:
             self.status.setText(self._status_fn(self.lang))
     def _render_deck_key(self, deck, track):
@@ -2739,6 +2741,7 @@ class Window(QMainWindow):
                 self.audio_diagnostic_dialog.stop_original()
             self._close_streams()
             self.audio_device_name = self.hostapi_name = ''
+            self._audio_on_rb = self._audio_on_fallback = False
             status_key = 'audio_close_failed' if self._audio_close_failed else 'audio_disconnected'
             self._status_fn = lambda lang, key=status_key: i18n.tr(key, lang)
             self._apply_status()
@@ -2822,6 +2825,17 @@ class Window(QMainWindow):
             self._ensure_audio_backend()
             self._start_audio_once()
         except Exception as error:
+            # A backend property (e.g. latency) or status update can fail
+            # even after both streams have been published. Retire them
+            # while the startup mute is still in effect.
+            if self.stream is not None or self.cue_stream is not None:
+                self._close_streams()
+                self.audio_device_name = self.hostapi_name = ''
+                self._audio_on_rb = self._audio_on_fallback = False
+                if self.audio_diag is not None:
+                    self.audio_diag.update(outcome='silent', cue=False, mode=None,
+                                           startup_error=str(error))
+                    self._save_audio_report(self.audio_diag)
             self._status_fn = lambda lang, e=str(error): i18n.tr('audio_error', lang).format(error=e)
             self._apply_status()
         finally:
@@ -2884,6 +2898,8 @@ class Window(QMainWindow):
                         streams[role] = self._open_stream(
                             device, extra, channels=channels,
                             callback=callback, role=role)
+                        record['sample_rate'] = getattr(streams[role], 'samplerate', None)
+                        record['blocksize'] = getattr(streams[role], 'blocksize', None)
                     except Exception as error:
                         record['error'] = str(error)
                         attempt_records.append(record)
@@ -2891,10 +2907,6 @@ class Window(QMainWindow):
                             first_error = error
                         plan_ok = False
                         break
-                    record['sample_rate'] = getattr(
-                        streams[role], 'samplerate', None)
-                    record['blocksize'] = getattr(
-                        streams[role], 'blocksize', None)
                     attempt_records.append(record)
                 if plan_ok:
                     for record in attempt_records:
@@ -2966,9 +2978,9 @@ class Window(QMainWindow):
                     i18n.tr('audio_fallback', lang).format(device=d)
             self._apply_status()
             return
-        diag['outcome'] = 'opened'
-        self._finish_audio_diag(
-            diag, on_rb=opened_device in rb_indices, on_fallback=False)
+        # Keep the current attempt in memory for rollback. Do not publish
+        # an opened report until the master stream properties are readable.
+        self.audio_diag = diag
         self.hostapi_name = hostapi_name
         self.audio_device_name = device_name or ''
         host_display = hostapi_name or 'default host'
@@ -2995,14 +3007,29 @@ class Window(QMainWindow):
             + (' • ' + i18n.tr('audio_cue_on', lang) if n == 'cue'
                else ' • ' + i18n.tr('audio_no_cue', lang)
                if n == 'no_cue' else '')
+        diag['outcome'] = 'opened'
+        self._finish_audio_diag(
+            diag, on_rb=opened_device in rb_indices, on_fallback=False)
         self._apply_status()
+
+    def _save_audio_report(self, diag):
+        # A secondary failure (including serialization errors) must never
+        # replace the device error, interrupt teardown or trigger a retry.
+        diag.pop('save_error', None)
+        try:
+            failure = save_audio_diagnostics(self.data_dir, diag)
+        except Exception as error:
+            failure = str(error) or type(error).__name__
+        if failure:
+            diag['save_error'] = failure
+
     def _finish_audio_diag(self, diag, on_rb, on_fallback):
         """Pass 25: store the ladder record, write it beside the
         settings, refresh the retry state and the picker surfaces."""
         self.audio_diag = diag
         self._audio_on_rb = bool(on_rb)
         self._audio_on_fallback = bool(on_fallback)
-        save_audio_diagnostics(self.data_dir, diag)
+        self._save_audio_report(diag)
         self._refresh_audio_surfaces(diag)
     def _refresh_audio_surfaces(self, diag):
         """Pass 25: the ladder outcome, where he can find it —
@@ -3053,6 +3080,9 @@ class Window(QMainWindow):
             reconnect_blocked=(self._audio_close_failed or self.midi._faulted
                                or self.device_journal.failure is not None),
             device_log_failure=self.device_journal.failure,
+            device_operation_error=self.device_journal.operation_error,
+            startup_error=(self.audio_diag or {}).get('startup_error'),
+            diagnostic_save_error=(self.audio_diag or {}).get('save_error'),
             midi_connected=self.midi.connected,
             midi_feedback=self.midi._out_port is not None,
             device=self.audio_device_name, hostapi=self.hostapi_name,
@@ -3084,6 +3114,11 @@ class Window(QMainWindow):
 
     def export_diagnostics(self):
         """Copy the last saved report. Export must never initialize a device."""
+        if (self.audio_diag or {}).get('save_error'):
+            # The disk copy may still describe an earlier, successful session.
+            QMessageBox.information(self, i18n.tr('diag_title', self.lang),
+                                    i18n.tr('diag_unsaved', self.lang))
+            return
         dest = copy_audio_diagnostics(self.data_dir, desktop_dir())
         if dest is None:
             QMessageBox.information(
@@ -3104,6 +3139,20 @@ class Window(QMainWindow):
         key = 'rec_button_on' if self._recording else 'rec_button'
         self.rec_button.setText(i18n.tr(key, self.lang))
         self.rec_button.setChecked(self._recording)
+    def capture_block_reason(self):
+        """Recording and original audition share a stream, never a session."""
+        if self._closing or self._audio_busy or self.midi._connecting:
+            return 'device_change_busy'
+        if self.device_journal.failure is not None:
+            return 'device_log_failed'
+        if self._audio_close_failed or self.midi._faulted:
+            return 'audio_close_failed'
+        if self._diagnostic_busy:
+            return 'original_busy'
+        if self._recording:
+            return 'recording_busy'
+        return None
+
     def toggle_recording(self):
         """Pass 39: REC on/off. Starting with no stream open
         explains itself in the status bar and stays off — the
@@ -3111,6 +3160,12 @@ class Window(QMainWindow):
         where the take landed."""
         if self._recording:
             self._stop_recording(show_dialog=True)
+            return
+        reason = self.capture_block_reason()
+        if reason is not None:
+            self.rec_button.setChecked(False)
+            self._status_fn = lambda lang: i18n.tr(reason, lang)
+            self._apply_status()
             return
         if self.stream is None:
             self.rec_button.setChecked(False)

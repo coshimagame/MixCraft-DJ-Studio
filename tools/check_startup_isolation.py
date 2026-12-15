@@ -89,6 +89,35 @@ class SourceIsolation(unittest.TestCase):
                     if isinstance(item, ast.Import):
                         self.assertNotIn('sounddevice', [a.name for a in item.names])
 
+    def test_tools_do_not_open_or_enumerate_devices(self):
+        backends = {'sounddevice', '_sounddevice', '_sounddevice_data', 'mido', 'rtmidi'}
+        forbidden = {'_ensure_audio_backend', '_enable_bundled_asio', '_import_audio_backend',
+                     'refresh_audio_devices', 'start_audio', 'query_devices', 'query_hostapis',
+                     'OutputStream', 'RawOutputStream', 'open_input', 'open_output',
+                     'open_port', 'get_output_names', 'get_input_names'}
+        for path in sorted((ROOT / 'tools').rglob('*.py')):
+            with self.subTest(path=path.relative_to(ROOT)):
+                tree = ast.parse(path.read_text(encoding='utf-8-sig'), filename=str(path))
+                if path.resolve() == Path(__file__).resolve():
+                    # Only this guard's tests deliberately exercise mock devices.
+                    tree.body = [n for n in tree.body if not (isinstance(n, ast.ClassDef)
+                                 and any(ast.unparse(b) == 'unittest.TestCase' for b in n.bases))]
+                self.assertFalse(calls(tree) & forbidden, calls(tree) & forbidden)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        self.assertFalse(backends & {a.name.split('.')[0] for a in node.names})
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertNotIn((node.module or '').split('.')[0], backends)
+                    elif isinstance(node, ast.Call):
+                        name = getattr(node.func, 'attr', getattr(node.func, 'id', ''))
+                        if name in {'__import__', 'import_module'} and node.args:
+                            module = getattr(node.args[0], 'value', None)
+                            if isinstance(module, str):
+                                self.assertNotIn(module.split('.')[0], backends)
+                        if name == 'connect' and isinstance(node.func, ast.Attribute):
+                            receiver = node.func.value
+                            self.assertNotEqual(getattr(receiver, 'attr', getattr(receiver, 'id', '')), 'midi')
+
     def test_export_and_timer_cannot_connect(self):
         for name in ('export_diagnostics', '_maybe_retry_audio', 'tick'):
             method = next(n for n in WINDOW.body if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -109,6 +138,44 @@ class JournalChecks(unittest.TestCase):
             records = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertEqual([r['phase'] for r in records], ['begin', 'error'])
             self.assertEqual(records[0]['token'], records[1]['token'])
+
+    def test_dual_failure_exposes_driver_and_journal_error(self):
+        journal = DeviceJournal('unused')
+        def write(operation, phase, token, **kwargs):
+            if phase == 'error':
+                raise OSError('disk full')
+        def acquire():
+            raise OSError('backend unavailable')
+        journal.write = write
+        with self.assertRaises(DeviceJournalError) as caught:
+            journal.run('audio.open', acquire)
+        self.assertIn('backend unavailable', str(caught.exception))
+        self.assertIn('disk full', str(caught.exception))
+        self.assertIn('audio.open/error', journal.failure)
+        with self.assertRaises(DeviceJournalError):
+            journal.run('midi.open', lambda: self.fail('retried on another backend'))
+
+    def test_failed_release_and_rollback_preserve_first_operation_error(self):
+        for rollback in (False, True):
+            journal = DeviceJournal('unused')
+            def write(operation, phase, token, **kwargs):
+                if phase in ('complete', 'error'):
+                    raise OSError('disk full')
+            journal.write = write
+            def fail_close(*args):
+                raise OSError('first close failed')
+            if rollback:
+                with self.assertRaises(DeviceCleanupError):
+                    journal.run('audio.open', lambda: object(), cleanup=fail_close)
+                operation = 'audio.open.rollback_close'
+            else:
+                with self.assertRaises(OSError):
+                    journal.release('audio.close', fail_close)
+                operation = 'audio.close'
+            self.assertIn('disk full', journal.failure)
+            with self.assertRaises(ValueError):
+                journal.release('midi.close', lambda: int('other failure'))
+            self.assertEqual(journal.operation_error, operation + ': first close failed')
 
     def test_failed_intent_write_prevents_driver_call(self):
         journal = DeviceJournal('unused')
