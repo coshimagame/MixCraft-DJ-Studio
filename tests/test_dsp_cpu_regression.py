@@ -58,9 +58,16 @@ def signal(kind, n=100000):
 def test_stretch_matches_frozen_reference_across_boundaries(kind, rate):
     audio = signal(kind)
     actual, reference = _TimeStretcher(), CorrectedOnsetReference()
+    # The frozen mono search is blind to exact polarity cancellation.
+    # The reference for [x, -x] is [x, x] with R inverted after stretching.
+    oracle_audio = audio.copy() if kind == 'opposite' else audio
+    if kind == 'opposite':
+        oracle_audio[:, 1] *= -1
     for size in [0, 1, 7, 256, 557, 16383, 20000, 63, 17000, 20000]:
         result = actual.read(audio, rate, size, None)
-        expected = reference.read(audio, rate, size, None)
+        expected = reference.read(oracle_audio, rate, size, None)
+        if kind == 'opposite':
+            expected[:, 1] *= -1
         np.testing.assert_allclose(result, expected, atol=2e-7, rtol=0)
         assert np.isfinite(result).all()
         if kind == 'left_only':
