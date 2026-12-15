@@ -23,6 +23,15 @@ jobs:
         run: python tools/check_startup_isolation.py
       - name: Test with real hardware imports forbidden
         run: python -m pytest -q
+      - name: Observe disconnected window and settings for 60 seconds
+        timeout-minutes: 3
+        run: python -I tools/check_disconnected_window.py
+      - name: Save stage A result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixAble-stage-A-result
+          path: artifacts/stage-a/run-*/result.json
       - name: Measure offline audio CPU (no device or GUI)
         env:
           MIXABLE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
