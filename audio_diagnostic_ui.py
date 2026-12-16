@@ -82,18 +82,25 @@ class AudioDiagnosticDialog(QDialog):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        self.live = QLabel()
+        self.live.setWordWrap(True)
+        self.live.setTextFormat(Qt.TextFormat.PlainText)
+        self.live.hide()
+        layout.addWidget(self.live)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
-        layout.addWidget(self.details)
+        layout.addWidget(self.details, 1)
+        self.inspect = QPushButton(self.trtext('Show current JSON snapshot', '現在の診断JSONを表示'))
+        self.inspect.setAutoDefault(False)
+        self.inspect.clicked.connect(self.show_snapshot)
+        self.inspect.hide()
+        layout.addWidget(self.inspect)
         save = QPushButton(self.trtext('Save diagnostic JSON', '診断JSONを保存'))
         save.clicked.connect(self.save_report)
         layout.addWidget(save)
-        # The 250 ms tick refreshes only the summary line. The full
-        # JSON details are re-rendered at most once per second and
-        # only when the text changed: re-setting several KB of text
-        # four times a second held the GIL in Qt layout work and is
-        # the prime suspect for the steady-state callback deadline
-        # misses measured on the real machine (2026-12-15 stage B).
+        # While connected, only an explicit request may expand the history.
+        # Keep the identity of the current meter, never a native stream handle.
+        self._live_meter = None
         self._details_text = None
         self._details_updated_at = None
         self.timer = QTimer(self)
@@ -175,6 +182,13 @@ class AudioDiagnosticDialog(QDialog):
             self.message.setText(owner.status.text())
 
     def refresh(self):
+        started = time.perf_counter()
+        self._refresh_display()
+        meter = self._live_meter
+        if meter is not None and meter.first_start is not None:
+            meter.note_display_refresh(started, time.perf_counter())
+
+    def _refresh_display(self):
         self.refresh_connections()
         if self.future is not None and self.future.done():
             future, self.future = self.future, None
@@ -206,8 +220,24 @@ class AudioDiagnosticDialog(QDialog):
             self.owner.last_original = original.receipt()
             self.stop_original()
             self.message.setText(self.trtext('Original audition finished. DJ playback remains paused.', '原音試聴が終了しました。DJ再生は一時停止のままです。'))
-        report = self.owner.audio_diagnostic_snapshot()
-        meter = report['telemetry']
+        owner = self.owner
+        stream = owner.stream
+        connected = stream is not None or owner.cue_stream is not None
+        active_meter = owner.audio_telemetry if connected else None
+        if active_meter is not self._live_meter:
+            self._live_meter = active_meter
+            self._details_updated_at = None
+            self.inspect.setVisible(connected)
+            self.live.setVisible(connected)
+            self.details.setVisible(not connected)
+        if connected:
+            meter = owner.audio_telemetry.summary()
+            report = dict(device=owner.audio_device_name, hostapi=owner.hostapi_name,
+                          output_rate=getattr(stream, 'samplerate', None))
+            self._update_live(meter, stream)
+        else:
+            report = owner.audio_diagnostic_snapshot()
+            meter = report['telemetry']
         summary = self.trtext(
             '{device} / {host}\nOutput: {rate} Hz | Actual block: {frames} frames\n'
             'Callback p99/max: {p99:.2f}/{maximum:.2f} ms | Deadline misses: {late} | Underruns: {under}\n'
@@ -221,7 +251,42 @@ class AudioDiagnosticDialog(QDialog):
                  under=meter['output_underflows'])
         if summary != self.summary.text():
             self.summary.setText(summary)
-        self._maybe_update_details(report)
+        if not connected:
+            self._maybe_update_details(report)
+
+    def _update_live(self, meter, stream):
+        owner = self.owner
+        receipt = owner.last_original
+        text = self.trtext(
+            '{channels} ch | MIDI {midi} | Peak {peak:.6f} | Status {status_count} | Errors {callback_exceptions}\n'
+            'Invalid samples {nonfinite_samples} | Over range {over_full_scale_samples} | '
+            'Gaps ≥1 block {extra_block_gap_count} | Longest extra gap {max_extra_callback_start_gap_ms:.2f} ms',
+            '{channels} ch｜MIDI {midi}｜ピーク {peak:.6f}｜状態通知 {status_count}｜例外 {callback_exceptions}\n'
+            '非有限値 {nonfinite_samples}｜過大入力 {over_full_scale_samples}｜'
+            '1ブロック以上の遅れ {extra_block_gap_count}｜最大の遅れ {max_extra_callback_start_gap_ms:.2f} ms'
+        ).format(channels=getattr(stream, 'channels', '?'),
+                 midi='ON' if owner.midi.connected else 'OFF', **meter)
+        if receipt:
+            peaks = ' / '.join(f'{v:.6f}' for v in receipt['channel_peaks'])
+            text += self.trtext('\nLast completed audition  ', '\n直前の試聴完了　')
+            text += f"{receipt['output_pair']}  {receipt['frames']} frames  [{peaks}]"
+        if self.details.isVisible():
+            text += self.trtext('\nJSON below is a snapshot. Save captures current values.',
+                                '\n下のJSONは表示時点の記録です。保存時には最新値を取得します。')
+        if text != self.live.text():
+            self.live.setText(text)
+
+    def show_snapshot(self):
+        if self._live_meter is None:
+            return
+        started = time.perf_counter()
+        self._details_updated_at = None
+        self._maybe_update_details(self.owner.audio_diagnostic_snapshot())
+        self.details.show()
+        self._refresh_display()
+        meter = self._live_meter
+        if meter is not None and meter.first_start is not None:
+            meter.note_display_refresh(started, time.perf_counter(), manual=True)
 
     def _maybe_update_details(self, report, now=None):
         """Re-render the JSON details at most once per second and
@@ -232,6 +297,14 @@ class AudioDiagnosticDialog(QDialog):
         if (self._details_updated_at is not None
                 and now - self._details_updated_at < 1.0):
             return False
+        # The saved file retains the two event rings in full. Avoid growing
+        # the text widget by hundreds of timing rows after a long session.
+        if 'telemetry' in report:
+            report = dict(report)
+            for name in ('telemetry', 'cue_telemetry'):
+                meter = report[name] = dict(report[name])
+                events = meter.pop('diagnostic_refresh_events', [])
+                meter['diagnostic_refresh_event_count'] = len(events)
         text = json.dumps(report, ensure_ascii=False, indent=2)
         self._details_updated_at = now
         if text == self._details_text:
