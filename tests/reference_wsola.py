@@ -7,9 +7,14 @@ import numpy as np
 import math
 from scipy.signal import lfilter
 RATE = 48000
-STRETCH_WINDOW = 2048
-STRETCH_HOP = 512
-STRETCH_TOL = 512
+# Geometry updated 2026-12-16 with the intentional KEY LOCK
+# quality change (2048/512/512 -> 1024/256/256, see
+# KEYLOCK_QUALITY_2026-12-16.md). The implementation below is
+# otherwise the frozen reference; equivalence tests now prove
+# the production stage matches this geometry exactly.
+STRETCH_WINDOW = 1024
+STRETCH_HOP = 256
+STRETCH_TOL = 256
 
 class ReferenceTimeStretcher:
     """Incremental WSOLA state for one deck (pass 33).

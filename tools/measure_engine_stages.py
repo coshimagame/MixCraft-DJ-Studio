@@ -199,6 +199,10 @@ def single_deck_engine(audio, stage, start):
     if start:
         e.command('seek', 0, start)
     e.command('play', 0, True)
+    # Raw-stage measurements exclude the 5 ms mid-track start
+    # fade (2026-12-16); they measure the steady path.
+    e.apply_pending()
+    e.decks[0]['_start_fade'] = 0
     return e
 
 
