@@ -1,4 +1,5 @@
 """Device-boundary diagnostics, independent of the DJ processing chain."""
+from collections import deque
 from dataclasses import dataclass, field
 import time
 
@@ -101,9 +102,16 @@ class AudioTelemetry:
         self.max_start_gap_seconds = 0.0
         self.max_gap_at_seconds = None
         self.extra_block_gaps = 0
+        # Written and exported only on the UI thread. Keep over two minutes
+        # of 250 ms ticks, independent of the callback event ring.
+        self.display_refreshes = deque(maxlen=512)
+
+    def note_display_refresh(self, started, ended, manual=False):
+        if self.first_start is not None and started >= self.first_start:
+            self.display_refreshes.append((started - self.first_start, ended - started, manual))
 
     def snapshot(self):
-        n = min(self.count, len(self.timings))
+        report = self.summary()
         kept = min(self.slow_count, len(self.slow_events))
         if self.slow_count <= len(self.slow_events):
             rows = self.slow_events[:kept]
@@ -115,9 +123,17 @@ class AudioTelemetry:
                      elapsed_ms=float(row[1] * 1000),
                      frames=int(row[2]), status=bool(row[3]))
                 for row in rows]
+        report['slow_callback_events'] = slow
+        report['diagnostic_refresh_events'] = [
+            dict(at_seconds=start, elapsed_ms=duration * 1000, manual=manual)
+            for start, duration, manual in self.display_refreshes]
+        return report
+
+    def summary(self):
+        """Bounded display counters. Never expand the event history here."""
+        n = min(self.count, len(self.timings))
         return dict(callbacks=self.count, output_frames=self.frames,
                     slow_callback_count=self.slow_count,
-                    slow_callback_events=slow,
                     output_rate=self.rate, last_buffer_frames=self.last_frames,
                     min_buffer_frames=self.min_frames, max_buffer_frames=self.max_frames,
                     callback_mean_ms=1000*self.seconds/max(1,self.count),
