@@ -169,7 +169,9 @@ class AudioDiagnosticDialog(QDialog):
         buttons['Disconnect audio'].setEnabled(connected)
         buttons['Connect MIDI'].setEnabled(ready and not owner.midi.connected)
         buttons['Disconnect MIDI'].setEnabled(owner.midi.connected)
-        if owner.device_journal.failure is not None or owner._audio_close_failed or owner.midi._faulted:
+        if (owner.device_journal.failure is not None or owner._audio_close_failed or owner.midi._faulted
+                or (not connected and (owner.devices.currentIndex() < 0
+                                       or (owner.audio_diag or {}).get('startup_error')))):
             self.message.setText(owner.status.text())
 
     def refresh(self):

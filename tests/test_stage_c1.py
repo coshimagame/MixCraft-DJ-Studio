@@ -157,3 +157,80 @@ def test_start_gap_is_separate_from_elapsed_and_uses_previous_frames(monkeypatch
     assert snap['max_extra_gap_at_seconds'] == pytest.approx(.03)
     assert snap['max_extra_callback_start_gap_ms'] == pytest.approx(15)
     assert snap['deadline_misses'] == snap['output_underflows'] == 0
+
+
+@pytest.mark.parametrize('change', ['name', 'host', 'channels', 'gone', 'rescan', 'same'])
+def test_scanned_endpoint_is_checked_before_open(monkeypatch, tmp_path, change):
+    application = QApplication.instance() or QApplication([])
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    devices = [dict(name='DDJ-RB ASIO', hostapi=0, max_input_channels=0,
+                    max_output_channels=4)]
+    calls = []
+
+    def open_fake(**opts):
+        calls.append(opts)
+        return SimpleNamespace(latency=.01, active=True, samplerate=44100, channels=4,
+                               start=lambda: None, stop=lambda: None, close=lambda: None)
+
+    monkeypatch.setattr(app, 'sd', SimpleNamespace(
+        query_devices=lambda: devices, OutputStream=open_fake,
+        query_hostapis=lambda: [dict(name=host, default_output_device=0)
+                                for host in ('ASIO', 'Windows WASAPI')]))
+    win = app.Window(audio=False)
+    try:
+        win.refresh_audio_devices()
+        win.devices.setCurrentIndex(2)
+        assert win.devices.currentData() == 0
+        if change == 'gone':
+            devices.clear()
+        elif change == 'channels':
+            devices[0]['max_output_channels'] = 2
+        elif change == 'host':
+            devices[0]['hostapi'] = 1
+        elif change in ('name', 'rescan'):
+            devices[0]['name'] = 'Other ASIO'
+        if change == 'rescan':
+            win.refresh_audio_devices()
+        win.start_audio()
+        if change == 'same':
+            assert len(calls) == 1 and calls[0]['channels'] == 4
+            assert win.audio_mode == 'single4'
+        else:
+            assert not calls and win.stream is None and win.devices.currentIndex() == -1
+            assert win.status.text() == app.i18n.tr('output_changed', win.lang)
+            if change != 'rescan':
+                assert win.audio_diagnostic_snapshot()['startup_error'] == win.status.text()
+            win.start_audio()
+            assert not calls  # Blank selection must not mean system default.
+    finally:
+        win.close()
+        assert application is not None
+
+
+def test_escape_during_playback(session):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    win, dialog, future, original = session
+    dialog.start_original()
+    future.set_result(original)
+    dialog.refresh()
+    assert win.diagnostic_original is original
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    assert not dialog.isVisible() and not dialog.timer.isActive()
+    assert not win._diagnostic_busy and win.diagnostic_original is None
+    assert win.last_original is None
+
+
+def test_bad_output_cannot_produce_a_success_receipt(session):
+    win, dialog, future, original = session
+    dialog.bus.setCurrentIndex(1)
+    dialog.start_original()
+    future.set_result(original)
+    dialog.refresh()
+    original.position = len(original.audio) - 10
+    out = np.full((256, 2), np.nan, np.float32)
+    diag.DeviceCallback(win.callback_cue4, win, 44100)(out, 256, None, None)
+    assert not out.any() and win.audio_telemetry.exceptions == 1
+    dialog.refresh()
+    assert win.last_original is None and not win._diagnostic_busy
+    assert dialog.bus.isEnabled() and win.diagnostic_original is None

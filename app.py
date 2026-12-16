@@ -2339,6 +2339,7 @@ class Window(QMainWindow):
         divider.setStyleSheet(f'color:{COLOR_BORDER_HI}')
         utility.addWidget(divider)
         self.devices = QComboBox()
+        self._scanned_outputs = {}
         # The device list can hold very long names; the combo is the
         # bar's one flexible element, so let it shrink to fit.
         self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -2647,13 +2648,23 @@ class Window(QMainWindow):
             hosts, devices = self.device_journal.run('audio.enumerate',
                 lambda: (sd.query_hostapis(), sd.query_devices()))
             selected = self.devices.currentData()
+            old = self._scanned_outputs.get(selected)
+            scanned = {i: (d['name'], hosts[d['hostapi']]['name'], d['max_output_channels'])
+                       for i, d in enumerate(devices) if d['max_output_channels'] >= 2}
+            # Reusing a PortAudio index must never silently select another device.
+            lost = (self.devices.currentIndex() < 0 or
+                    (isinstance(selected, int) and
+                     (old is None or scanned.get(selected) != old)))
+            self._scanned_outputs = scanned
             while self.devices.count() > 2:
                 self.devices.removeItem(2)
-            for index, info in enumerate(devices):
-                if info['max_output_channels'] >= 2:
-                    self.devices.addItem(info['name'] + ' / ' + hosts[info['hostapi']]['name'], index)
-            index = self.devices.findData(selected)
-            self.devices.setCurrentIndex(max(0, index))
+            for index, (name, host, _) in scanned.items():
+                self.devices.addItem(name + ' / ' + host, index)
+            row = 1 if selected is None else self.devices.findData(selected)
+            self.devices.setCurrentIndex(-1 if lost else row)
+            if lost:
+                self._status_fn = lambda lang: i18n.tr('output_changed', lang)
+                self._apply_status()
         except Exception as error:
             self._status_fn = lambda lang, e=str(error): i18n.tr('audio_error', lang).format(error=e)
             self._apply_status()
@@ -2844,6 +2855,10 @@ class Window(QMainWindow):
             self._audio_busy = False
 
     def _start_audio_once(self):
+        if self.devices.currentIndex() < 0:
+            self._status_fn = lambda lang: i18n.tr('output_changed', lang)
+            self._apply_status()
+            return
         self._audio_attempted = True
         self._audio_last_attempt = time.monotonic()
         self._audio_generation = getattr(self, '_audio_generation', 0) + 1
@@ -2860,6 +2875,22 @@ class Window(QMainWindow):
         # own speakers must never be a silent mystery again.
         self._audio_inventory = self.device_journal.run('audio.inventory',
             lambda: OutputInventory.capture(sd, include_default=selection is None))
+        expected = self._scanned_outputs.get(selection)
+        if expected is not None:
+            inventory = self._audio_inventory
+            current = None
+            if 0 <= selection < len(inventory.devices):
+                info = inventory.devices[selection]
+                current = (info['name'], inventory.hosts[info['hostapi']]['name'],
+                           info['max_output_channels'])
+            if current != expected:
+                self.devices.setCurrentIndex(-1)
+                self._status_fn = lambda lang: i18n.tr('output_changed', lang)
+                self._apply_status()
+                self._finish_audio_diag(dict(outcome='silent', selection=str(selection),
+                    attempts=[], startup_error=self.status.text(), mode=None, cue=False),
+                    on_rb=False, on_fallback=False)
+                return
         landscape = diagnose_ladder(self._audio_inventory)
         rb_indices = set()
         device_names = {}
