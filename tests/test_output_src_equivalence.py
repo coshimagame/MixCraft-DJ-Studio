@@ -1,5 +1,12 @@
 """Streaming SRC equivalence, clocks, routing, and allocation regressions.
 
+Tolerance note (2026-12-16 playback-load optimisation): the direct
+polyphase matmul accumulates the same 96 kernel taps in a different
+order than the frozen reference gather, so outputs differ at
+float32 rounding level (measured max 4.2e-7, about -128 dBFS).
+atol is 1e-6 for that reason; kernel, phase, history and source
+clock assertions are unchanged and exact.
+
 CI only under the hardware import guard. The frozen converter is independent
 of the implementation under test; no audio device or actual callback is opened.
 """
@@ -61,7 +68,7 @@ def test_pcm_history_phase_and_source_clock_match_reference(rates, channels, kin
         out, expected = np.empty((n, channels), np.float32), np.empty((n, channels), np.float32)
         actual(out, n, 'clock', 'status')
         reference(expected, n, 'clock', 'status')
-        np.testing.assert_allclose(out, expected, rtol=0, atol=3e-7)
+        np.testing.assert_allclose(out, expected, rtol=0, atol=1e-6)
         np.testing.assert_array_equal(actual.history, reference.history)
         assert actual.phase == reference.phase
         assert np.isfinite(out).all()
@@ -89,7 +96,7 @@ def test_every_fractional_phase_and_chunk_partition():
         assert state['position'] == 480
         outputs.append(np.concatenate(pieces))
     np.testing.assert_array_equal(outputs[0], outputs[1])
-    np.testing.assert_allclose(outputs[0], outputs[2], rtol=0, atol=3e-7)
+    np.testing.assert_allclose(outputs[0], outputs[2], rtol=0, atol=1e-6)
 
 
 def test_engine_events_and_master_cue_match_through_converter():
@@ -125,7 +132,7 @@ def test_engine_events_and_master_cue_match_through_converter():
             events.append(eng.events.get())
         return np.concatenate(result), np.concatenate(recorded), events, sizes
     actual, reference = run(_NativeRateCallback), run(ReferenceRateCallback)
-    np.testing.assert_allclose(actual[0], reference[0], rtol=0, atol=3e-7)
+    np.testing.assert_allclose(actual[0], reference[0], rtol=0, atol=1e-6)
     np.testing.assert_array_equal(actual[1], reference[1])  # WAV tap is before SRC.
     assert actual[2:] == reference[2:]  # Control timestamps and render sizes.
     assert np.max(np.abs(actual[0][-256:, 2:])) > .01  # Cue survives closed faders.
