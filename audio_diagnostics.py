@@ -1,5 +1,5 @@
 """Device-boundary diagnostics, independent of the DJ processing chain."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 import numpy as np
@@ -19,6 +19,28 @@ class OriginalAudio:
     level: float = .25  # explicitly adjustable diagnostic output level
     bus: int = 0
     finished: bool = False
+    failed: bool = False
+    output_complete: bool = False
+    channel_peaks: np.ndarray = field(default_factory=lambda: np.zeros(4, np.float32))
+    _block_peaks: np.ndarray = field(default_factory=lambda: np.zeros(4, np.float32))
+    output_channels: int = 0
+
+    def receipt(self):
+        """Called on the UI thread only after the final block is published."""
+        return dict(output_pair='MASTER 1/2' if self.bus == 0 else 'CUE 3/4',
+                    source_rate=self.source_rate, output_rate=self.output_rate,
+                    frames=self.position, source_peak=self.source_peak,
+                    final_level=self.level, invalid_samples=self.invalid_samples,
+                    channel_peaks=self.channel_peaks[:self.output_channels].tolist(),
+                    physical_output_verified=False)
+
+    def observe_output(self, magnitude):
+        channels = magnitude.shape[1]
+        if channels not in (2, 4) or self.bus not in (0, 2) or self.bus + 2 > channels:
+            raise ValueError('Invalid original audition output layout')
+        self.output_channels = channels
+        np.max(magnitude, axis=0, out=self._block_peaks[:channels], initial=0)
+        np.maximum(self.channel_peaks, self._block_peaks, out=self.channel_peaks)
 
     def render(self, out):
         """Copy native-rate PCM; no EQ, limiter, sync, stretch or mixer."""
@@ -77,6 +99,8 @@ class AudioTelemetry:
         self.previous_start = None
         self.previous_frames = 0
         self.max_start_gap_seconds = 0.0
+        self.max_gap_at_seconds = None
+        self.extra_block_gaps = 0
 
     def snapshot(self):
         n = min(self.count, len(self.timings))
@@ -99,7 +123,10 @@ class AudioTelemetry:
                     callback_mean_ms=1000*self.seconds/max(1,self.count),
                     callback_max_ms=1000*self.max_seconds,
                     callback_p99_ms=float(np.percentile(self.timings[:n],99)*1000) if n else 0,
+                    callback_p99_window=n,
                     max_extra_callback_start_gap_ms=1000*self.max_start_gap_seconds,
+                    max_extra_gap_at_seconds=self.max_gap_at_seconds,
+                    extra_block_gap_count=self.extra_block_gaps,
                     deadline_misses=self.deadline_misses, status_count=self.status_count,
                     output_underflows=self.underflows, nonfinite_samples=self.nonfinite,
                     over_full_scale_samples=self.over_one, peak=self.peak,
@@ -130,28 +157,40 @@ class DeviceCallback:
             out.fill(0)
             meter.quiesced += 1
             return
+        original = None
         try:
             original = getattr(self.owner, 'diagnostic_original', None) if not self.cue_endpoint else None
             if original is not None:
                 # The performance clock is paused during this independent
                 # audition. MIDI is gated by the diagnostics dialog too.
                 self.owner.engine.apply_pending()
-                original.render(out)
+                if original.failed or original.output_complete:
+                    out.fill(0)
+                    original = None
+                else:
+                    original.render(out)
             else:
                 self.callback(out, frames, time_info, status)
             finite = np.isfinite(out)
             if not finite.all():
                 meter.nonfinite += int(out.size - np.count_nonzero(finite))
                 np.nan_to_num(out, copy=False, nan=0, posinf=0, neginf=0)
-            peak = float(np.max(np.abs(out), initial=0))
+            magnitude = np.abs(out)
+            peak = float(np.max(magnitude, initial=0))
             meter.peak = max(meter.peak, peak)
             if peak > 1:
-                meter.over_one += int(np.count_nonzero(np.abs(out) > 1))
+                meter.over_one += int(np.count_nonzero(magnitude > 1))
                 np.clip(out, -1, 1, out=out)
+                if original is not None:
+                    np.minimum(magnitude, 1, out=magnitude)
+            if original is not None:
+                original.observe_output(magnitude)
         except Exception as exc:
             # PortAudio otherwise stops invoking a callback after an
             # unhandled Python error. Never leave uninitialised output.
             out.fill(0)
+            if original is not None:
+                original.failed = True
             meter.exceptions += 1
             meter.last_error = str(exc)
         # The UI may retire this callback while numpy releases the GIL. A
@@ -159,6 +198,11 @@ class DeviceCallback:
         if self._retired():
             out.fill(0)
             meter.quiesced += 1
+        elif original is not None:
+            if original is not self.owner.diagnostic_original:
+                out.fill(0)  # Stop/Esc while numpy released the GIL.
+            elif original.finished and not original.failed:
+                original.output_complete = True
         elapsed = time.perf_counter() - started
         if meter.first_start is None:
             meter.first_start = started
@@ -170,8 +214,13 @@ class DeviceCallback:
             row[3] = 1.0 if status else 0.0
             meter.slow_count += 1
         if meter.previous_start is not None:
-            meter.max_start_gap_seconds = max(meter.max_start_gap_seconds,
-                started-meter.previous_start-meter.previous_frames/self.rate)
+            period = meter.previous_frames / self.rate
+            extra = started - meter.previous_start - period
+            if extra > meter.max_start_gap_seconds:
+                meter.max_start_gap_seconds = extra
+                meter.max_gap_at_seconds = started - meter.first_start
+            if extra >= period:
+                meter.extra_block_gaps += 1
         meter.previous_start, meter.previous_frames = started, frames
         meter.timings[meter.count % len(meter.timings)] = elapsed
         meter.count += 1

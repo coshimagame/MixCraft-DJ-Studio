@@ -14,6 +14,7 @@ class AudioDiagnosticDialog(QDialog):
         super().__init__(owner)
         self.owner = owner
         self.future = None
+        self._request = None
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.resize(730, 600)
         self.setWindowTitle(self.trtext('Audio settings / diagnostics', '音声設定・診断'))
@@ -113,7 +114,10 @@ class AudioDiagnosticDialog(QDialog):
         if reason is not None:
             self.message.setText(i18n.tr(reason, self.owner.lang))
             return
-        track = self.owner.decks[self.deck.currentIndex()].wave.track
+        deck_index, bus = self.deck.currentIndex(), self.bus.currentIndex() * 2
+        if deck_index not in (0, 1) or bus not in (0, 2):
+            return
+        track = self.owner.decks[deck_index].wave.track
         if track is None:
             self.message.setText(self.trtext('Load a track on the selected deck first.', '選択したデッキに曲を読み込んでください。'))
             return
@@ -121,17 +125,20 @@ class AudioDiagnosticDialog(QDialog):
         if stream is None or not stream.active:
             self.message.setText(self.trtext('Connect audio explicitly before auditioning.', '先に「音声を接続」を操作してください。'))
             return
-        if self.bus.currentIndex() == 1 and stream.channels < 4:
+        if bus == 2 and stream.channels < 4:
             self.message.setText(self.trtext('CUE diagnosis requires a single 4-channel stream.', 'CUE原音試聴にはDDJ-RB ASIOなどの4ch出力が必要です。'))
             return
         self.stop_original()
+        self.owner.last_original = None
+        self._request = (stream, getattr(self.owner, '_audio_generation', 0),
+                         deck_index, track, bus)
         self.owner._diagnostic_busy = True
+        self.refresh_connections()
         with self.owner._cue_lock:
             self.owner._cue_fifo.clear()
         self.owner.engine.command('stop_preview')
         for deck in (0, 1):
             self.owner.engine.command('play', deck, False)
-        self.play.setEnabled(False)
         try:
             self.future = self.owner.pool.submit(prepare_original, track.path, stream.samplerate)
         except Exception as error:
@@ -141,6 +148,7 @@ class AudioDiagnosticDialog(QDialog):
         self.message.setText(self.trtext('Preparing native-rate PCM…', '出力レートのPCMを準備中…'))
 
     def stop_original(self):
+        self._request = None
         if self.future is not None:
             self.future.cancel()
             self.future = None
@@ -152,6 +160,8 @@ class AudioDiagnosticDialog(QDialog):
         owner = self.owner
         connected = owner.stream is not None or owner.cue_stream is not None
         ready = owner.capture_block_reason() is None
+        self.deck.setEnabled(not owner._diagnostic_busy)
+        self.bus.setEnabled(not owner._diagnostic_busy)
         self.play.setEnabled(ready and owner.stream is not None)
         buttons = self.connection_buttons
         buttons['Scan outputs'].setEnabled(ready and not connected)
@@ -168,17 +178,30 @@ class AudioDiagnosticDialog(QDialog):
             future, self.future = self.future, None
             try:
                 original = future.result()
-                if self.owner.stream is None or int(round(self.owner.stream.samplerate)) != original.output_rate:
-                    raise RuntimeError(self.trtext('Output changed; start diagnosis again.', '出力が変更されました。診断を再開してください。'))
+                # Never retarget a pending decode, even to a same-rate replacement.
+                stream, generation, deck, track, bus = self._request
+                if (self.owner.stream is not stream
+                        or getattr(self.owner, '_audio_generation', 0) != generation
+                        or self.owner.capture_block_reason() != 'original_busy'
+                        or not stream.active or stream.channels < bus + 2
+                        or int(round(stream.samplerate)) != original.output_rate
+                        or self.deck.currentIndex() != deck or self.bus.currentIndex() * 2 != bus
+                        or self.owner.decks[deck].wave.track is not track):
+                    raise RuntimeError(self.trtext('Source or output changed. Audition cancelled.',
+                                                   '音源または出力が変わったため試聴を中止しました。'))
                 original.level = self.level.value() / 100
-                original.bus = self.bus.currentIndex() * 2
+                original.bus = bus
                 self.owner.diagnostic_original = original
                 self.message.setText(self.trtext('Original PCM audition — DJ processing bypassed.', '原音PCMを試聴中 — DJ音声加工はバイパス中'))
             except Exception as exc:
                 self.stop_original()
                 self.message.setText(str(exc))
         original = self.owner.diagnostic_original
-        if original is not None and original.finished:
+        if original is not None and original.failed:
+            self.stop_original()
+            self.message.setText(self.trtext('Output error. Audition stopped.', '出力エラーのため試聴を停止しました。'))
+        elif original is not None and original.output_complete:
+            self.owner.last_original = original.receipt()
             self.stop_original()
             self.message.setText(self.trtext('Original audition finished. DJ playback remains paused.', '原音試聴が終了しました。DJ再生は一時停止のままです。'))
         report = self.owner.audio_diagnostic_snapshot()
@@ -227,6 +250,12 @@ class AudioDiagnosticDialog(QDialog):
                 self.message.setText(path)
             except OSError as exc:
                 self.message.setText(str(exc))
+
+    def done(self, result):
+        # Esc invokes reject()/done() without necessarily sending closeEvent.
+        self.timer.stop()
+        self.stop_original()
+        super().done(result)
 
     def closeEvent(self, event):
         self.timer.stop()

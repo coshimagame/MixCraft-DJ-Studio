@@ -1956,6 +1956,7 @@ class Window(QMainWindow):
         self.audio_telemetry = AudioTelemetry()
         self.audio_cue_telemetry = AudioTelemetry()
         self.diagnostic_original = None
+        self.last_original = None
         self._diagnostic_busy = False
         self.audio_diagnostic_dialog = None
         self.callback_count = 0
@@ -2849,6 +2850,7 @@ class Window(QMainWindow):
         self.audio_telemetry = AudioTelemetry()
         self.audio_cue_telemetry = AudioTelemetry()
         self.diagnostic_original = None
+        self.last_original = None
         selection = self.devices.currentData()
         # Pass 25: the ladder is diagnosable. The device landscape
         # is captured BEFORE opening; every open attempt below
@@ -3087,6 +3089,7 @@ class Window(QMainWindow):
             midi_feedback=self.midi._out_port is not None,
             device=self.audio_device_name, hostapi=self.hostapi_name,
             mode='original' if original is not None else 'dj',
+            last_completed_original=self.last_original if stream is not None else None,
             internal_rate=RATE,
             output_rate=getattr(stream, 'samplerate', None),
             output_channels=getattr(stream, 'channels', None),
@@ -3109,7 +3112,7 @@ class Window(QMainWindow):
             original=(dict(source_rate=original.source_rate, output_rate=original.output_rate,
                            subtype=original.subtype, invalid_samples=original.invalid_samples,
                            source_peak=original.source_peak, manual_level=original.level,
-                           position=original.position, bypasses_internal_rate=True)
+                           position=original.position, bus=original.bus, bypasses_internal_rate=True)
                       if original is not None else None))
 
     def export_diagnostics(self):
