@@ -512,13 +512,26 @@ class _OnePole:
 # resample path — sync, phase lock and the journal keep their
 # existing source-frame semantics untouched. Both decks run the
 # identical stage, so the read-ahead (~STRETCH_WINDOW frames,
-# ≈43 ms) is the same on both and no position compensation is
+# ≈21 ms) is the same on both and no position compensation is
 # needed anywhere. Cleanest in the 0.85–1.18 rate range (SET BPM
 # ±6 plus track-vs-set differences); outside it the stage still
 # runs — quality degrades, nothing drops or crashes.
-STRETCH_WINDOW = 2048
-STRETCH_HOP = 512
-STRETCH_TOL = 512
+#
+# 2026-12-16 quality pass (KEYLOCK_QUALITY_2026-12-16.md): the
+# user isolated an audible wobble / momentary-filter character
+# to this stage on the real machine, inside the deadline. The
+# old 2048/512/512 geometry smeared transients over ~43 ms and
+# modulated the envelope at the hop rate. Halving the window
+# and hop (1024/256, search ±256) measured ~17% less AM
+# sideband energy (5-60 Hz envelope spectrum, rates
+# 0.92-1.08), tighter transient concentration and peak-offset
+# spread, at +~0.13 ms VM CPU per deck-block. Continuity
+# penalties, envelope-weighted and stereo correlation, and
+# rate-change smoothing measured no consistent gain and were
+# not adopted.
+STRETCH_WINDOW = 1024
+STRETCH_HOP = 256
+STRETCH_TOL = 256
 # Complementary weights preserve the level of correlated material. Only
 # path switches and automatic sync corrections use this short splice.
 _SPLICE = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, SMOOTH_FRAMES)))[:, None]
@@ -722,6 +735,7 @@ def _new_deck():
                 key_lock=True, cue_preview=False, cue_held=False,
                 nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
                 _read_end=None, _read_rate=1.0, _splice=None, _sync_move=False,
+                _start_fade=0,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
 
 # Pass 26 (REAL SYNC): phase alignment constants. The lock corrects
@@ -1101,6 +1115,16 @@ class Engine:
                             d['cue_held'] = False
                             d['nudge_bend'] = 0.0
                         elif value:
+                            # 2026-12-16: 5 ms start fade when
+                            # starting mid-track. Playback used
+                            # to begin at whatever waveform
+                            # amplitude the position held — an
+                            # audible crackle/beep on the button
+                            # press (real-machine report). A
+                            # start at frame 0 keeps the raw
+                            # unity path bit-exact.
+                            if d['position'] > 0:
+                                d['_start_fade'] = SMOOTH_FRAMES
                             self._on_deck_start(index, extra_events)
             elif action == 'seek':
                 if d['track'] is not None:
@@ -1199,6 +1223,8 @@ class Engine:
                         d['cue_preview'] = True
                         d['cue_held'] = True
                         d['nudge_bend'] = 0.0
+                        if d['position'] > 0:
+                            d['_start_fade'] = SMOOTH_FRAMES
                         action, value = 'cue_preview_start', d['cue']
             elif action == 'cue_release':
                 if d['track'] is not None and d.get('cue_preview'):
@@ -1240,7 +1266,8 @@ class Engine:
                     # playback from the hot cue on the press,
                     # whether the deck was playing or paused.
                     d['playing'] = True
-                    if not was_playing:
+                    if not was_playing and d['position'] > 0:
+                        d['_start_fade'] = SMOOTH_FRAMES
                         # A hot-cue start is a play start: AUTO
                         # SYNC / start-quantize apply exactly as
                         # for the PLAY button.
@@ -1638,6 +1665,16 @@ class Engine:
             block = self._read_deck(d, active_frames,
                                     self._effective_rate(d, active_frames))
             n = len(block)
+            if n and d.get('_start_fade'):
+                # Raised-cosine start fade (see _apply 'play').
+                # The plain unity read returns a view of the
+                # track audio, so copy before scaling.
+                fade = d['_start_fade']
+                take = min(n, fade)
+                block = block.copy()
+                start = SMOOTH_FRAMES - fade
+                block[:take] *= _SPLICE[start:start + take]
+                d['_start_fade'] = fade - take
             if n:
                 block = self._process_deck(d, cur, block, n)
                 volume_const = cur.get('volume_const')

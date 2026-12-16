@@ -11,7 +11,12 @@ from reference_wsola import ReferenceTimeStretcher
 
 
 class CorrectedOnsetReference(ReferenceTimeStretcher):
-    """Keep the frozen oracle, replacing only its seven known erased frames."""
+    """Keep the frozen oracle, replacing only its known erased frames.
+
+    Four frames at the 1024 window (seven at the old 2048):
+    the Hann envelope stays under the division threshold for
+    that long at the very start.
+    """
 
     def reset(self, position):
         super().reset(position)
@@ -20,7 +25,7 @@ class CorrectedOnsetReference(ReferenceTimeStretcher):
 
     def read(self, audio, rate, frames, loop):
         result = super().read(audio, rate, frames, loop)
-        n = min(frames, 7 - self.emitted)
+        n = min(frames, 4 - self.emitted)
         if n > 0:
             np.testing.assert_array_equal(result[:n], 0)
             result[:n] = self._source(audio, self.start + self.emitted, n, loop)
