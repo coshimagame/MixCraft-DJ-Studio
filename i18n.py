@@ -302,6 +302,12 @@ STRINGS = {
         "en": "Output selection changed or unavailable. No audio device opened.",
         "jp": "出力先が変更されたか選択されていないため、音声を接続しませんでした。",
     },
+    "output_not_found": {
+        "en": "The remembered output was not found. No audio device "
+              "opened — scan outputs in Audio settings and choose again.",
+        "jp": "前回の出力先が見つからないため、音声を接続しませんでした。"
+              "音声設定・診断で「出力を検索」して選び直してください。",
+    },
     "audio_error": {
         "en": "Audio unavailable: {error}",
         "jp": "出力エラー: {error}",
