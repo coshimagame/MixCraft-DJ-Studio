@@ -390,18 +390,35 @@ def estimate_bpm(audio):
     if bpm < 90: bpm *= 2  # dance-music prior; not a reliable meter detector
     return round(bpm, 1), float(np.clip(ac[lag] / (ac[0]+1e-12), 0, 1))
 
+_RAMP_INDEX = np.arange(SMOOTH_FRAMES, dtype=np.float64)
+
 def _smooth(state, key, target, frames):
-    """A 240-frame linear ramp, independent of callback block size."""
+    """A 240-frame linear ramp, independent of callback block size.
+
+    A settled parameter returns a cached constant array (callers
+    must not mutate it) and records `state[key + '_const']` so the
+    render path can take scalar fast paths; while ramping the
+    constant is None. Values are identical either way."""
     ramps = state.setdefault('_ramps', {})
     previous, remaining, step = ramps.get(key, (state[key], 0, 0.0))
     if target != previous:
         remaining = SMOOTH_FRAMES
         step = (target - state[key]) / remaining
+    if not remaining:
+        state[key] = target
+        ramps[key] = (target, 0, step)
+        state[key + '_const'] = target
+        cached = state.get(key + '_settled')
+        if cached is None or len(cached) != frames or cached[0] != target:
+            cached = np.full(frames, target, dtype=np.float64)
+            state[key + '_settled'] = cached
+        return cached
     n = min(frames, remaining)
     values = np.full(frames, target, dtype=np.float64)
-    values[:n] = state[key] + step * np.arange(n)
+    values[:n] = state[key] + step * _RAMP_INDEX[:n]
     state[key] = state[key] + step*n if n < remaining else target
     ramps[key] = (target, remaining-n, step)
+    state[key + '_const'] = None
     return values
 
 def _soft_limit(out):
@@ -417,11 +434,46 @@ class _OnePole:
     def __init__(self, cutoff):
         self.alpha = 1 - math.exp(-2 * math.pi * cutoff / RATE)
         self.state = np.zeros(2, dtype=np.float64)
+        self._b = np.array([self.alpha])
+        self._a = np.array([1.0, -(1.0 - self.alpha)])
+        self._advance_weights = {}
+    def advance(self, x):
+        """Warm the history without producing output.
+
+        The end state of the recurrence over a block has a closed
+        form — decayed old state plus a fixed-weight dot product —
+        so a bypassed crossover/filter (neutral EQ, centred
+        FILTER) no longer pays a full lfilter call per deck per
+        callback just to stay warm. The state matches run()'s to
+        float64 rounding (~1e-16 relative); engaging the control
+        afterwards sounds identical."""
+        n = len(x)
+        if not n:
+            return
+        cached = self._advance_weights.get(n)
+        if cached is None:
+            decay = (1.0 - self.alpha) ** n
+            weights = self.alpha * (1.0 - self.alpha) ** np.arange(
+                n - 1, -1, -1, dtype=np.float64)
+            cached = (decay, weights)
+            if len(self._advance_weights) < 8:
+                self._advance_weights[n] = cached
+        decay, weights = cached
+        self.state = decay * self.state + weights @ x
+    def run_alpha(self, x, a):
+        """run() with one constant coefficient for the whole block
+        (a settled FILTER knob), skipping the per-sample alpha
+        array and its transition scan."""
+        if not len(x): return x.astype(np.float64)
+        y, _ = lfilter([a], [1, -(1-a)], x, axis=0,
+                       zi=((1-a)*self.state)[None, :])
+        self.state = y[-1].copy()
+        return y
     def run(self, x, alpha=None):
         if not len(x): return x.astype(np.float64)
         if alpha is None:
             a = self.alpha
-            y, _ = lfilter([a], [1, -(1-a)], x, axis=0,
+            y, _ = lfilter(self._b, self._a, x, axis=0,
                            zi=((1-a)*self.state)[None, :])
             self.state = y[-1].copy()
             return y
@@ -549,21 +601,41 @@ class _TimeStretcher:
             if side:
                 mid = (seg[:, 0] - seg[:, 1]) * .5
             np.divide(mid, env, out=ref, where=ok)
-            if np.max(np.abs(ref)) > 1e-9:
-                pair = self._source(audio, int(round(nominal)) - TOL,
-                                    overlap + 2 * TOL, loop)
+            if max(ref.max(), -ref.min()) > 1e-9:
                 # Only the search signal changes. Both channels still use
-                # one lag and the original stereo samples below.
-                cand = ((pair[:, 0] - pair[:, 1]) if side else
-                        (pair[:, 0] + pair[:, 1])) * .5
-                scores = correlate(cand, ref, mode='valid', method='fft')
+                # one lag and the original stereo samples below. The
+                # common contiguous read builds the mono candidate
+                # directly instead of copying a float64 stereo block.
+                cand_start = int(round(nominal)) - TOL
+                cand_count = overlap + 2 * TOL
+                if (0 <= cand_start and cand_start + cand_count <= len(audio)
+                        and (loop is None or cand_start + cand_count <= loop[1])):
+                    pair = audio[cand_start:cand_start + cand_count]
+                    cand = ((pair[:, 0].astype(np.float64)
+                             - pair[:, 1]) if side else
+                            (pair[:, 0].astype(np.float64)
+                             + pair[:, 1])) * .5
+                else:
+                    pair = self._source(audio, cand_start, cand_count, loop)
+                    cand = ((pair[:, 0] - pair[:, 1]) if side else
+                            (pair[:, 0] + pair[:, 1])) * .5
                 squared = cand * cand
                 cumulative = np.empty(len(cand) + 1, dtype=np.float64)
                 cumulative[0] = 0
                 np.cumsum(squared, out=cumulative[1:])
                 energy_squared = np.maximum(cumulative[overlap:] - cumulative[:-overlap], 0)
                 energy = np.sqrt(energy_squared)
-                scores = scores / (energy + 1e-9)
+                # Playback-load optimisation (2026-12-16): the FFT
+                # correlation was the single largest callback cost.
+                # A float32 direct correlation is ~2.6x cheaper in
+                # the VM measurement; its rounding (~1e-7 relative)
+                # can only flip the winner when the top candidates
+                # are near-tied, so any near-tie inside a widened
+                # band falls back to the exact float64 direct
+                # correlation below and the chosen lag is unchanged.
+                scores = np.correlate(cand.astype(np.float32),
+                                      ref.astype(np.float32),
+                                      mode='valid') / (energy + 1e-9)
                 # A quiet window following a loud one can lose its energy in
                 # prefix-sum subtraction. Use direct sums in that condition;
                 # a wrong winner here can shift the next audible transient.
@@ -571,13 +643,21 @@ class _TimeStretcher:
                     32 * np.finfo(np.float64).eps * len(cand) * cumulative[-1])
                 # Periodic/DC passages may also have numerically tied candidates.
                 # Preserve the reference's tie decision instead of allowing
-                # FFT/cumulative-sum rounding to choose a different source jump.
+                # float32/cumulative-sum rounding to choose a different
+                # source jump.
                 best = float(np.max(scores))
-                if uncertain_energy or np.count_nonzero(scores >= best - 1e-10 * max(1.0, abs(best))) > 1:
+                if uncertain_energy or np.count_nonzero(scores >= best - 1e-4 * max(1.0, abs(best))) > 1:
                     scores = np.correlate(cand, ref, mode='valid') / (
                         np.sqrt(np.convolve(squared, np.ones(overlap), mode='valid')) + 1e-9)
                 chosen += int(np.argmax(scores)) - TOL
-        src = self._source(audio, chosen, W, loop)
+        if (0 <= chosen and chosen + W <= len(audio)
+                and (loop is None or chosen + W <= loop[1])):
+            # float32 samples times the float64 window upcast
+            # elementwise to exactly the float64 product the
+            # converted copy produced.
+            src = audio[chosen:chosen + W]
+        else:
+            src = self._source(audio, chosen, W, loop)
         end = self.synth + W
         self.out[self.synth:end] += src * self.win[:, None]
         self.env[self.synth:end] += self.win
@@ -1265,24 +1345,83 @@ class Engine:
             self._cur.get('_ramps', {}).pop('cross', None)
             self.preview = None
 
+    @staticmethod
+    def _advance_history(filt, x):
+        advance = getattr(filt, 'advance', None)
+        if advance is not None:
+            advance(x)
+        else:
+            filt.run(x)
+
     def _process_deck(self, d, cur, block, frames):
+        # Settled controls are known constants (see _smooth), so
+        # neutrality needs no per-block array scans. A missing
+        # constant (direct callers that never smoothed) falls back
+        # to scanning the arrays, as before.
+        eq_const = [cur.get(k + '_const') for k in ('eq_low','eq_mid','eq_high')]
+        if all(c is not None for c in eq_const):
+            eq_active = any(c != 1 for c in eq_const)
+        else:
+            eq_active = any(np.any(cur[k + '_arr'][:frames] != 1)
+                            for k in ('eq_low','eq_mid','eq_high'))
+        filter_const = cur.get('filter_const')
+        if filter_const is not None:
+            filter_active = filter_const != 0.5
+        else:
+            filter_active = bool(np.any(cur['filter_arr'][:frames] != 0.5))
+        if d['_lp_low'] is None:
+            d['_lp_low'], d['_lp_high'] = _OnePole(200), _OnePole(4000)
+        if d['_lp_filter'] is None:
+            d['_lp_filter'], d['_hp_filter'] = _OnePole(20000), _OnePole(20)
+        if not eq_active and not filter_active and d['_splice'] is None:
+            # Fully neutral: the dry block is the output. Only the
+            # crossover/filter histories advance (closed form), so
+            # engaging a control later has no activation transient
+            # and no callback-length dependence.
+            for filt in (d['_lp_low'], d['_lp_high'],
+                         d['_lp_filter'], d['_hp_filter']):
+                self._advance_history(filt, block)
+            return block
         x = block.astype(np.float64)
         if d['_splice'] is not None:
             self._blend_splice(d, x)
-        eq = [cur[k + '_arr'][:frames, None] for k in ('eq_low','eq_mid','eq_high')]
         # Keep crossover history warm even while the dry signal bypasses it.
         # Otherwise neutral first samples get processed or discarded solely
         # according to callback length, causing an activation transient.
-        if d['_lp_low'] is None:
-            d['_lp_low'], d['_lp_high'] = _OnePole(200), _OnePole(4000)
-        low = d['_lp_low'].run(x)
-        upper = d['_lp_high'].run(x)
-        if any(np.any(g != 1) for g in eq):
-            x = low*eq[0] + (upper-low)*eq[1] + (x-upper)*eq[2]
-        f = cur['filter_arr'][:frames]
-        if d['_lp_filter'] is None:
-            d['_lp_filter'], d['_hp_filter'] = _OnePole(20000), _OnePole(20)
-        if np.any(f != 0.5):
+        if eq_active:
+            low = d['_lp_low'].run(x)
+            upper = d['_lp_high'].run(x)
+            if all(c is not None for c in eq_const):
+                x = (low*eq_const[0] + (upper-low)*eq_const[1]
+                     + (x-upper)*eq_const[2])
+            else:
+                eq = [cur[k + '_arr'][:frames, None]
+                      for k in ('eq_low','eq_mid','eq_high')]
+                x = low*eq[0] + (upper-low)*eq[1] + (x-upper)*eq[2]
+        else:
+            self._advance_history(d['_lp_low'], x)
+            self._advance_history(d['_lp_high'], x)
+        if filter_active and filter_const is not None:
+            # Settled FILTER knob: scalar coefficients instead of
+            # per-sample pow/exp arrays. Same values elementwise.
+            f = filter_const
+            low_cut = 100 * 200**(min(f, .5)*2)
+            high_cut = 20 * 200**(max(f-.5, 0)*2)
+            run_alpha = getattr(d['_lp_filter'], 'run_alpha', None)
+            if run_alpha is not None:
+                low = run_alpha(x, 1-math.exp(-2*math.pi*low_cut/RATE))
+                high = x - d['_hp_filter'].run_alpha(
+                    x, 1-math.exp(-2*math.pi*high_cut/RATE))
+            else:
+                low = d['_lp_filter'].run(
+                    x, np.full(frames, 1-math.exp(-2*math.pi*low_cut/RATE)))
+                high = x - d['_hp_filter'].run(
+                    x, np.full(frames, 1-math.exp(-2*math.pi*high_cut/RATE)))
+            wet = min(abs(f-.5)/.05, 1)
+            filtered = low if f < .5 else high
+            x = x*(1-wet) + filtered*wet
+        elif filter_active:
+            f = cur['filter_arr'][:frames]
             low_cut = 100 * 200**(np.minimum(f, .5)*2)
             high_cut = 20 * 200**(np.maximum(f-.5, 0)*2)
             low = d['_lp_filter'].run(x, 1-np.exp(-2*np.pi*low_cut/RATE))
@@ -1291,8 +1430,8 @@ class Engine:
             filtered = np.where((f < .5)[:,None], low, high)
             x = x*(1-wet) + filtered*wet
         else:
-            d['_lp_filter'].run(x)
-            d['_hp_filter'].run(x)
+            self._advance_history(d['_lp_filter'], x)
+            self._advance_history(d['_hp_filter'], x)
         return x.astype('float32')
 
     def _effective_rate(self, d, frames):
@@ -1476,9 +1615,19 @@ class Engine:
             active_frames = min(frames, self.preview[1]-self.preview[0])
         else:
             cross_arr = _smooth(self._cur, 'cross', self.cross, frames)
-            gains = [np.cos(cross_arr*np.pi/2)[:,None], np.sin(cross_arr*np.pi/2)[:,None]]
+            cross_const = self._cur.get('cross_const')
+            if cross_const is not None:
+                # Settled crossfader: scalar gains, no per-block
+                # cos/sin arrays. Same float64 values the array
+                # path produced elementwise.
+                gains = [math.cos(cross_const*np.pi/2),
+                         math.sin(cross_const*np.pi/2)]
+            else:
+                gains = [np.cos(cross_arr*np.pi/2)[:,None],
+                         np.sin(cross_arr*np.pi/2)[:,None]]
             active_frames = frames
         master_arr = _smooth(self._cur, 'master', self.master, frames)
+        master_const = self._cur.get('master_const')
         for di, (d, gain) in enumerate(zip(self.decks, gains)):
             if d['track'] is None or not d['playing']:
                 self._clear_splice(d)
@@ -1491,19 +1640,36 @@ class Engine:
             n = len(block)
             if n:
                 block = self._process_deck(d, cur, block, n)
-                level = (cur['volume_arr'][:n]*cur['gain_arr'][:n])[:,None]
-                deck_mix = block*level
+                volume_const = cur.get('volume_const')
+                gain_const = cur.get('gain_const')
+                if volume_const is not None and gain_const is not None:
+                    deck_mix = block * (volume_const * gain_const)
+                else:
+                    level = (cur['volume_arr'][:n]*cur['gain_arr'][:n])[:,None]
+                    deck_mix = block*level
                 if cue is not None and di in self.cue_decks:
-                    cue[:n] += block * cur['gain_arr'][:n, None]
-                out[:n] += deck_mix*gain[:n]
+                    if gain_const is not None:
+                        cue[:n] += block * gain_const
+                    else:
+                        cue[:n] += block * cur['gain_arr'][:n, None]
+                out[:n] += deck_mix * (gain[:n] if isinstance(gain, np.ndarray)
+                                       else gain)
             if not d['playing']:
                 self._clear_splice(d)
         if cue is not None:
-            cue[:] = _soft_limit(cue.astype('float32'))
-        out = (out * master_arr[:, None]).astype('float32')
-        if np.max(np.abs(out), initial=0) > 0.98: self.overloads += 1
+            cue[:] = _soft_limit(cue.astype('float32', copy=False))
+        if master_const is not None:
+            if master_const != 1.0:
+                out = (out * master_const).astype('float32')
+        else:
+            out = (out * master_arr[:, None]).astype('float32')
+        peak = float(np.max(np.abs(out), initial=0))
+        if peak > 0.98: self.overloads += 1
         out = _soft_limit(out)
-        self.peak = float(np.max(np.abs(out), initial=0))
+        # Soft limiting is monotonic in magnitude, so the limited
+        # peak is the limit of the peak; no second scan needed.
+        self.peak = (0.90 + 0.08 * math.tanh((peak - 0.90) / 0.08)
+                     if peak > 0.90 else peak)
         self.frame += frames
         if self.preview:
             self.preview[0] += frames
