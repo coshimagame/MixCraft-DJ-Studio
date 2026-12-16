@@ -298,6 +298,10 @@ STRINGS = {
         "jp": "出力 {device} を開けなかったので、システム既定の出力で"
               "鳴らしています",
     },
+    "output_changed": {
+        "en": "Output selection changed or unavailable. No audio device opened.",
+        "jp": "出力先が変更されたか選択されていないため、音声を接続しませんでした。",
+    },
     "audio_error": {
         "en": "Audio unavailable: {error}",
         "jp": "出力エラー: {error}",
