@@ -21,11 +21,11 @@ sys.path.insert(0, str(ROOT))
 def load_converter():
     """Load only the converter class; callers install their import guard first."""
     import numpy as np
-    from scipy.signal import upfirdn
+    from numpy.lib.stride_tricks import sliding_window_view
     tree = ast.parse((ROOT / 'app.py').read_text(encoding='utf-8-sig'))
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                 and n.name == '_NativeRateCallback')
-    ns = {'np': np, 'math': math, 'upfirdn': upfirdn}
+    ns = {'np': np, 'math': math, 'sliding_window_view': sliding_window_view}
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'app.py', 'exec'), ns)
     return ns['_NativeRateCallback']
 
