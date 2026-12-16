@@ -432,22 +432,28 @@ def _wave_columns_image(cols, height, midpoint, scale, played, minimum=0):
 
     No decimation, smoothing or change of peak resolution. Avoid thousands
     of Python->Qt drawLine calls competing with the audio thread's GIL.
+
+    2026-12-16: packed into one uint32 ARGB array instead of an
+    (h, w, 4) uint8 build with per-channel fills. The ink RGB is
+    the same on both sides of the playhead (#222b1c == 34,43,28);
+    only alpha differs (255 played / 100 ahead), so the pixels are
+    identical. Measured in the VM at 1100x83: 2.30 ms -> 0.38 ms
+    median per waveform — the old build, twice per 40 ms tick,
+    held the GIL past a 256-frame ASIO deadline by itself.
     """
     width = len(cols)
     if width == 0 or height <= 0:
         return QImage()
     radii = np.maximum(minimum, (cols * scale).astype(np.int32))
-    ink = np.abs(np.arange(height)[:, None] - midpoint) <= radii[None, :]
-    rgba = np.empty((height, width, 4), np.uint8)
-    color = QColor(COLOR_LCD_INK)
-    rgba[:, :, :3] = (color.red(), color.green(), color.blue())
-    # Ahead-of-playhead ink uses the original ghost colour.
+    ink = np.abs(np.arange(height, dtype=np.int32)[:, None] - midpoint) \
+        <= radii[None, :]
     played = max(0, min(width, played))
-    rgba[:, played:, :3] = (34, 43, 28)
-    alpha = np.full(width, 100, np.uint8)
+    alpha = np.full(width, 100, np.uint32)
     alpha[:played] = 255
-    rgba[:, :, 3] = ink * alpha
-    return QImage(rgba.data, width, height, width*4,
+    # RGBA8888 memory order R,G,B,A packed into one uint32.
+    pixels = np.ascontiguousarray(
+        ((ink * alpha) << 24) | np.uint32(0x1C2B22))
+    return QImage(pixels.data, width, height, width*4,
                   QImage.Format.Format_RGBA8888).copy()
 
 
@@ -481,6 +487,13 @@ class Waveform(QWidget):
         # screen compresses the waveform before it scrolls — the
         # design height still gets its full size from the stretch.
         self.setMinimumHeight(84)
+        # Overview strip cache: its columns depend only on the
+        # track and width, its raster only on those plus the
+        # played split (pos_x, which moves ~1 px per 0.2 s).
+        # Rebuilding both every 40 ms tick was pure GIL time
+        # taken from the audio callback (2026-12-16).
+        self._overview_cols = None    # ((track id, width), cols)
+        self._overview_image = None   # ((track id, width, pos_x), image)
     def paintEvent(self, event):
         p = QPainter(self)
         # Pass 14: the waveform lives behind old-LCD glass — pale
@@ -579,10 +592,19 @@ class Waveform(QWidget):
         p.drawLine(0, main_h, w, main_h)
         omid = oy + WAVE_OVERVIEW_HEIGHT/2
         pos_x = int(self.position/max(1, total)*w)
-        ocols = window_columns(self.track.peaks, total, 0, total, w)
-        omid_i = int(omid)
-        p.drawImage(0, oy, _wave_columns_image(ocols, WAVE_OVERVIEW_HEIGHT,
-            omid_i-oy, WAVE_OVERVIEW_HEIGHT/2-2, pos_x, minimum=1))
+        cols_key = (id(self.track), w)
+        if self._overview_cols is None or self._overview_cols[0] != cols_key:
+            self._overview_cols = (cols_key, window_columns(
+                self.track.peaks, total, 0, total, w))
+            self._overview_image = None
+        image_key = (id(self.track), w, pos_x)
+        if self._overview_image is None \
+                or self._overview_image[0] != image_key:
+            omid_i = int(omid)
+            self._overview_image = (image_key, _wave_columns_image(
+                self._overview_cols[1], WAVE_OVERVIEW_HEIGHT,
+                omid_i-oy, WAVE_OVERVIEW_HEIGHT/2-2, pos_x, minimum=1))
+        p.drawImage(0, oy, self._overview_image[1])
         if show_grid:
             # Overview: BAR ticks only — beat ticks would merge
             # into a solid band at whole-track scale. Pass 28:
@@ -1203,6 +1225,27 @@ def save_app_settings(data_dir, settings):
     except OSError:
         pass
 
+def remembered_output(settings):
+    """The last explicitly chosen output as (name, host, channels),
+    or None. User request, 2026-12-16: 「音声の検索は起動時に
+    やっておいてほしい。毎回検索してからじゃないと選べないのが
+    めんどい」. A startup scan would break startup isolation (the
+    kernel-incident rule: no device import/enumeration/connection
+    at launch), so instead the CHOICE is remembered and shown
+    pre-selected; the device itself is only touched when he
+    presses 音声を接続, where the name/host/channels identity is
+    re-verified against a fresh inventory before anything opens."""
+    saved = (settings or {}).get('audio_output')
+    if not isinstance(saved, dict):
+        return None
+    name, host = saved.get('name'), saved.get('host')
+    channels = saved.get('channels')
+    if not (isinstance(name, str) and name
+            and isinstance(host, str) and host
+            and isinstance(channels, int) and channels >= 2):
+        return None
+    return (name, host, channels)
+
 def live_templates_dir(home=None):
     """Ableton's User Library Templates folder — where Live's
     'Save as Template' puts the base .als — or None when it does
@@ -1722,12 +1765,25 @@ class Deck(QFrame):
         self.volume_label.setStyleSheet(SECTION_LABEL_QSS)
         self.volume_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         fader_box.addWidget(self.volume_label)
+        # CUE lamp (user request, 2026-12-16: 「各デッキのフェーダ
+        # 付近にどっちのCUEやってるかランプかなんかあるといい
+        # な」): a lamp pill directly above this deck's channel
+        # fader, lit amber while the deck is in the headphone CUE
+        # (monitor) set. It paints from the same set_monitor()
+        # state as the deck strip's MONITOR chip, so the two can
+        # never disagree. The fader gives back the lamp's height
+        # so the mixer block's height budget is unchanged.
+        self.cue_lamp = QLabel('')
+        self.cue_lamp.setFixedHeight(19)
+        self.cue_lamp.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        fader_box.addWidget(self.cue_lamp)
+        self._paint_cue_lamp(bool(self.monitor_on))
         self.volume = QSlider(Qt.Orientation.Vertical)
         self.volume.setStyleSheet(fader_qss)
         self.volume.setRange(0, 127)
         self.volume.setValue(127)   # unity; 127 steps match DDJ-RB 7-bit
         self.volume.setFixedWidth(84)
-        self.volume.setFixedHeight(240)
+        self.volume.setFixedHeight(240 - 19 - 4)
         self.volume.valueChanged.connect(lambda v: window.engine.command('volume', index, v/127))
         fader_box.addWidget(self.volume)
         self.knob_box = QWidget()
@@ -1858,6 +1914,31 @@ class Deck(QFrame):
                 'border:1px solid rgba(34,43,28,0.35);border-radius:2px;'
                 'font-size:11px;font-weight:700;padding:2px 8px')
 
+    def _paint_cue_lamp(self, on):
+        """The fader-side CUE lamp: filled amber ● CUE while this
+        deck is monitored, a hollow ○ CUE while it is not — the
+        same filled/hollow language as the state chips, in the
+        mixer's amber accent so it reads at a glance beside the
+        fader. Called from set_monitor (the one state owner);
+        the lamp widget is built after the first set_monitor in
+        __init__, hence the guard."""
+        lamp = getattr(self, 'cue_lamp', None)
+        if lamp is None:
+            return
+        lamp.setText('● CUE' if on else '○ CUE')
+        lamp.setToolTip(i18n.tr('monitor_on' if on else 'monitor_off',
+                                self.window.lang))
+        if on:
+            lamp.setStyleSheet(
+                f'background:{COLOR_KNOB_ACCENT};color:#141310;'
+                f'border:1px solid {COLOR_KNOB_ACCENT};border-radius:9px;'
+                'font-size:11px;font-weight:800;padding:1px 8px')
+        else:
+            lamp.setStyleSheet(
+                f'background:transparent;color:{COLOR_TEXT_MUTE};'
+                f'border:1px solid {COLOR_BORDER_HI};border-radius:9px;'
+                'font-size:11px;font-weight:700;padding:1px 8px')
+
     def set_monitor(self, on, force=False):
         """Pass 15: the MONITOR chip's state — HOLLOW ink (heavy
         outline, no fill) while this deck is monitored, so it can
@@ -1869,6 +1950,7 @@ class Deck(QFrame):
         if self.monitor_on == on and not force:
             return
         self.monitor_on = on
+        self._paint_cue_lamp(on)
         self.monitor_btn.setText(
             i18n.tr('monitor_on' if on else 'monitor_off',
                     self.window.lang))
@@ -2363,6 +2445,20 @@ class Window(QMainWindow):
         self.devices.setMinimumContentsLength(12)
         self.devices.addItem('Automatic / WASAPI優先', 'auto')
         self.devices.addItem('System default / システム既定', None)
+        # Remembered output (2026-12-16): shown pre-selected from
+        # settings alone — no backend import, enumeration or
+        # connection at startup (isolation unchanged). Its item
+        # data is a ('remembered', name, host, channels) tuple;
+        # start_audio resolves it against a fresh inventory and
+        # refuses to open anything if the identity does not match
+        # exactly one device.
+        remembered = remembered_output(self.settings)
+        if remembered is not None:
+            self.devices.addItem(remembered[0] + ' / ' + remembered[1],
+                                 ('remembered',) + remembered)
+            self.devices.setCurrentIndex(self.devices.count() - 1)
+        self.devices.currentIndexChanged.connect(
+            self._remember_output_selection)
         utility.addWidget(self.devices,1)
         self.apply_button = QPushButton('Apply / 適用')
         self.apply_button.clicked.connect(self.start_audio)
@@ -2655,6 +2751,22 @@ class Window(QMainWindow):
         self._apply_status()
         return True
 
+    def _save_remembered_output(self, name, host, channels):
+        self.settings['audio_output'] = dict(
+            name=name, host=host, channels=int(channels))
+        save_app_settings(self.data_dir, self.settings)
+
+    def _remember_output_selection(self, _index):
+        """Persist an explicit scanned-device choice so the next
+        launch shows it pre-selected (see remembered_output).
+        'auto' / system-default / remembered rows do not overwrite
+        the saved device."""
+        data = self.devices.currentData()
+        identity = self._scanned_outputs.get(data) \
+            if isinstance(data, int) else None
+        if identity is not None:
+            self._save_remembered_output(*identity)
+
     def refresh_audio_devices(self):
         """Explicit scan from settings; construction and diagnostics never scan."""
         if self._audio_action_blocked():
@@ -2665,13 +2777,23 @@ class Window(QMainWindow):
             hosts, devices = self.device_journal.run('audio.enumerate',
                 lambda: (sd.query_hostapis(), sd.query_devices()))
             selected = self.devices.currentData()
-            old = self._scanned_outputs.get(selected)
+            old = self._scanned_outputs.get(selected) \
+                if isinstance(selected, int) else None
             scanned = {i: (d['name'], hosts[d['hostapi']]['name'], d['max_output_channels'])
                        for i, d in enumerate(devices) if d['max_output_channels'] >= 2}
             # Reusing a PortAudio index must never silently select another device.
             lost = (self.devices.currentIndex() < 0 or
                     (isinstance(selected, int) and
                      (old is None or scanned.get(selected) != old)))
+            # A remembered row resolves only on an exact
+            # name/host/channels match, and only when it is unique.
+            if isinstance(selected, tuple) and selected[:1] == ('remembered',):
+                matches = [i for i, identity in scanned.items()
+                           if identity == selected[1:]]
+                if len(matches) == 1:
+                    selected = matches[0]
+                else:
+                    lost = True
             self._scanned_outputs = scanned
             while self.devices.count() > 2:
                 self.devices.removeItem(2)
@@ -2704,7 +2826,19 @@ class Window(QMainWindow):
             name = info['name']
             is_rb_asio = 'ASIO' in host and rb_name_match(name, host)
         if is_rb_asio:
-            options.update(samplerate=44100, blocksize=0)
+            # 512 frames (~11.6 ms at 44.1 kHz), requested
+            # explicitly. blocksize=0 (host-selected) landed on
+            # 256 frames on the user's DDJ-RB; even after the
+            # 2026-12-16 callback lightening, two-deck playback
+            # still overran that 5.8 ms deadline 46 times in
+            # ~90 s (p99 5.22 ms). 512 doubles the deadline for
+            # +5.8 ms of latency — the right trade for a mix
+            # recorder, and the status line / diagnostics report
+            # the stream's actual blocksize and latency, so the
+            # cost stays visible. If the driver refuses 512 the
+            # open fails visibly; there is no silent retry at
+            # another size or on another device.
+            options.update(samplerate=44100, blocksize=512)
             options['callback'] = _NativeRateCallback(cb, RATE, 44100, channels)
             selectors = getattr(sd, 'AsioSettings', None)
             if selectors is not None:
@@ -2892,7 +3026,35 @@ class Window(QMainWindow):
         # own speakers must never be a silent mystery again.
         self._audio_inventory = self.device_journal.run('audio.inventory',
             lambda: OutputInventory.capture(sd, include_default=selection is None))
-        expected = self._scanned_outputs.get(selection)
+        if isinstance(selection, tuple) and selection[:1] == ('remembered',):
+            # Remembered output: resolve the saved identity against
+            # this fresh inventory. Exactly one exact
+            # name/host/channels match may open; zero or several
+            # opens NOTHING and prompts a scan instead of silently
+            # landing on another device.
+            inventory = self._audio_inventory
+            matches = [i for i, info in enumerate(inventory.devices)
+                       if info['max_output_channels'] >= 2
+                       and (info['name'],
+                            inventory.hosts[info['hostapi']]['name'],
+                            info['max_output_channels']) == selection[1:]]
+            if len(matches) != 1:
+                self._status_fn = lambda lang: \
+                    i18n.tr('output_not_found', lang)
+                self._apply_status()
+                self._finish_audio_diag(dict(
+                    outcome='silent', selection=str(selection),
+                    attempts=[], startup_error=self.status.text(),
+                    mode=None, cue=False),
+                    on_rb=False, on_fallback=False)
+                return
+            selection = matches[0]
+            self._scanned_outputs[selection] = tuple(
+                self.devices.currentData()[1:])
+            self.devices.setItemData(self.devices.currentIndex(),
+                                     selection)
+        expected = self._scanned_outputs.get(selection) \
+            if isinstance(selection, int) else None
         if expected is not None:
             inventory = self._audio_inventory
             current = None
@@ -3058,6 +3220,11 @@ class Window(QMainWindow):
                else ' • ' + i18n.tr('audio_no_cue', lang)
                if n == 'no_cue' else '')
         diag['outcome'] = 'opened'
+        if opened_device is not None and device_name:
+            info = self._audio_inventory.devices[opened_device]
+            self._save_remembered_output(
+                device_name, hostapi_name,
+                info['max_output_channels'])
         self._finish_audio_diag(
             diag, on_rb=opened_device in rb_indices, on_fallback=False)
         self._apply_status()

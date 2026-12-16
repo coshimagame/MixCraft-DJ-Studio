@@ -385,8 +385,11 @@ def test_explicit_rb_asio_uses_native_rate_and_cue(_qapp, monkeypatch):
 
         def OutputStream(self, **kwargs):
             self.calls.append(kwargs)
+            # blocksize 512 since 2026-12-16: host-selected (0)
+            # landed on 256 frames and two-deck playback overran
+            # the 5.8 ms deadline on the real DDJ-RB.
             if (kwargs['samplerate'] != 44100
-                    or kwargs['blocksize'] != 0
+                    or kwargs['blocksize'] != 512
                     or kwargs['channels'] != 4):
                 raise RuntimeError('unsupported native format')
             return _FakeStream()
