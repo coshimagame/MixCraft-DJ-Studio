@@ -221,10 +221,18 @@ class DeviceCallback:
         self.callback, self.owner, self.rate = callback, owner, rate
         self.cue_endpoint = cue_endpoint
         self.post_src = getattr(callback, 'post_src_guard', False) is True
-        # Non-overlapping storage per stream. The native 512 x 4 path
-        # does not allocate full-block scan arrays in the callback.
-        self._mask = np.empty(512*4, dtype=np.bool_)
-        self._magnitude = np.empty(512*4, dtype=np.float32)
+        # Prebuild contiguous 2ch and 4ch views. One stream, one scan
+        # at a time. Both layouts reuse the same fixed workspace.
+        self._scan_frames = 512
+        mask = np.empty(self._scan_frames * 4, dtype=np.bool_)
+        magnitude = np.empty(mask.size, dtype=np.float32)
+        wide = np.empty(mask.size, dtype=np.float64)
+        self._scan = {
+            ch: (mask[:self._scan_frames*ch].reshape(-1, ch),
+                 magnitude[:self._scan_frames*ch].reshape(-1, ch),
+                 wide[:self._scan_frames*ch].reshape(-1, ch))
+            for ch in (2, 4)
+        }
         self.generation = getattr(owner, '_audio_generation', 0)
         self.telemetry = owner.audio_cue_telemetry if cue_endpoint else owner.audio_telemetry
 
@@ -279,36 +287,44 @@ class DeviceCallback:
                 self.callback(out, frames, time_info, status)
                 if self.post_src and frames:
                     source = self.callback
-            if out.size <= self._mask.size and out.dtype == np.float32:
-                mask = self._mask[:out.size].reshape(out.shape)
-                magnitude = self._magnitude[:out.size].reshape(out.shape)
-            else:  # Nonstandard host sizes; never truncate a block.
-                mask = np.empty(out.shape, dtype=np.bool_)
-                magnitude = np.empty_like(out)
-            np.isfinite(out, out=mask)
-            if not mask.all():
-                meter.nonfinite += int(out.size - np.count_nonzero(mask))
-                np.nan_to_num(out, copy=False, nan=0, posinf=0, neginf=0)
-            np.abs(out, out=magnitude)
-            peak = final_peak = float(np.max(magnitude, initial=0))
-            meter.peak = max(meter.peak, peak)
-            if peak > 1:
-                np.greater(magnitude, 1, out=mask)
-                over = int(np.count_nonzero(mask))
-                meter.over_one += over
-                for ch in range(min(out.shape[1], len(meter.channel_over))):
-                    meter.channel_over[ch] += int(np.count_nonzero(mask[:, ch]))
-            if source is not None and peak > .98:
-                meter.post_src_samples += self._round_peaks(out, magnitude, mask)
-                final_peak = float(np.max(magnitude, initial=0))
-            if final_peak > 1:
-                meter.hard_clips += int(np.count_nonzero(magnitude > 1))
-                np.clip(out, -1, 1, out=out)
-                final_peak = 1.
+            # Only the final scan is chunked. Render, phase advancement,
+            # timestamps, deadlines and event counts remain per host block.
+            channels = out.shape[1]
+            flags, single, wide = self._scan[channels]
+            values = single if out.dtype == np.float32 else wide
+            for start in range(0, len(out), self._scan_frames):
+                block = out if len(out) <= self._scan_frames else out[start:start+self._scan_frames]
+                n = len(block)
+                mask = flags if n == self._scan_frames else flags[:n]
+                magnitude = values if n == self._scan_frames else values[:n]
+                np.isfinite(block, out=mask)
+                if not mask.all():
+                    meter.nonfinite += int(block.size - np.count_nonzero(mask))
+                    np.logical_not(mask, out=mask)
+                    np.copyto(block, 0., where=mask)
+                np.abs(block, out=magnitude)
+                high = float(np.max(magnitude, initial=0))
+                peak = max(peak, high)
+                if high > 1:
+                    np.greater(magnitude, 1, out=mask)
+                    over += int(np.count_nonzero(mask))
+                    for ch in range(channels):
+                        meter.channel_over[ch] += int(np.count_nonzero(mask[:, ch]))
+                if source is not None and high > .98:
+                    meter.post_src_samples += self._round_peaks(block, magnitude, mask)
+                    high = float(np.max(magnitude, initial=0))
+                if high > 1:
+                    np.greater(magnitude, 1, out=mask)
+                    meter.hard_clips += int(np.count_nonzero(mask))
+                    np.clip(block, -1, 1, out=block)
+                    high = 1.
+                    if original is not None:
+                        np.minimum(magnitude, 1, out=magnitude)
+                final_peak = max(final_peak, high)
                 if original is not None:
-                    np.minimum(magnitude, 1, out=magnitude)
-            if original is not None:
-                original.observe_output(magnitude)
+                    original.observe_output(magnitude)
+            meter.peak = max(meter.peak, peak)
+            meter.over_one += over
         except Exception as exc:
             # PortAudio otherwise stops invoking a callback after an
             # unhandled Python error. Never leave uninitialised output.
