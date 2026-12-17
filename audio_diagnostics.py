@@ -73,6 +73,59 @@ def prepare_original(path, output_rate):
                          source_rate, output_rate, info.subtype, invalid, source_peak)
 
 
+class _BlockHistory:
+    """One bounded ring per fault type. Expand only on manual snapshots."""
+    def __init__(self):
+        self.rows = np.zeros((128, 13), dtype=np.float64)
+        self.count = 0
+
+    def add(self, meter, started, frames, elapsed, extra, status, peak, over,
+            source, original, decks):
+        row = self.rows[self.count % len(self.rows)]
+        row[0] = started - meter.first_start
+        row[1] = meter.frames
+        row[2] = frames
+        row[3] = elapsed
+        row[4] = extra
+        row[5] = bool(status)
+        row[6] = peak
+        row[7] = over
+        row[8] = getattr(source, 'render_seconds', -1)
+        row[9] = getattr(source, 'src_seconds', -1)
+        row[10] = original
+        for i in (0, 1):
+            flags = -1
+            if not original and isinstance(decks, list) and len(decks) > i:
+                deck = decks[i]
+                if isinstance(deck, dict):
+                    flags = (int(bool(deck.get('playing')))
+                             | int(bool(deck.get('key_lock'))) << 1
+                             | int(bool(deck.get('sync'))) << 2)
+            row[11+i] = flags
+        self.count += 1
+
+    def snapshot(self):
+        def state(flags):
+            if flags < 0:
+                return None
+            bits = int(flags)
+            return dict(playing=bool(bits & 1), key_lock=bool(bits & 2), sync=bool(bits & 4))
+
+        count = self.count
+        dropped = max(0, count - len(self.rows))
+        events = []
+        for index in range(dropped, count):
+            r = self.rows[index % len(self.rows)]
+            events.append(dict(at_seconds=float(r[0]), first_frame=int(r[1]),
+                               frames=int(r[2]), elapsed_ms=float(r[3]*1000),
+                               extra_start_gap_ms=float(r[4]*1000), status=bool(r[5]),
+                               peak=float(r[6]), over_full_scale_samples=int(r[7]),
+                               render_ms=float(r[8]*1000) if r[8] >= 0 else None,
+                               src_ms=float(r[9]*1000) if r[9] >= 0 else None,
+                               original=bool(r[10]), deck_a=state(r[11]), deck_b=state(r[12])))
+        return dict(total=count, dropped=dropped, events=events)
+
+
 class AudioTelemetry:
     """Fixed-size timing history; includes the complete output resampler cost.
 
@@ -95,6 +148,12 @@ class AudioTelemetry:
         # spikes line up with a GUI timer period.
         self.slow_events = np.zeros((512, 4), dtype=np.float64)
         self.slow_count = 0
+        self.deadlines = _BlockHistory()
+        self.start_gaps = _BlockHistory()
+        self.overloads = _BlockHistory()
+        self.channel_over = [0] * 4
+        self.post_src_samples = self.hard_clips = 0
+        self.output_peak = 0.0
         self.first_start = None
         self.last_error = ''
         self.previous_start = None
@@ -124,6 +183,10 @@ class AudioTelemetry:
                      frames=int(row[2]), status=bool(row[3]))
                 for row in rows]
         report['slow_callback_events'] = slow
+        report['deadline_history'] = self.deadlines.snapshot()
+        report['start_gap_history'] = self.start_gaps.snapshot()
+        report['overload_history'] = self.overloads.snapshot()
+        report['over_full_scale_by_channel'] = self.channel_over.copy()
         report['diagnostic_refresh_events'] = [
             dict(at_seconds=start, elapsed_ms=duration * 1000, manual=manual)
             for start, duration, manual in self.display_refreshes]
@@ -146,6 +209,8 @@ class AudioTelemetry:
                     deadline_misses=self.deadline_misses, status_count=self.status_count,
                     output_underflows=self.underflows, nonfinite_samples=self.nonfinite,
                     over_full_scale_samples=self.over_one, peak=self.peak,
+                    post_src_knee_samples=self.post_src_samples,
+                    hard_clipped_samples=self.hard_clips, output_peak=self.output_peak,
                     callback_exceptions=self.exceptions,last_error=self.last_error,
                     quiesced_callbacks=self.quiesced)
 
@@ -155,8 +220,29 @@ class DeviceCallback:
     def __init__(self, callback, owner, rate, cue_endpoint=False):
         self.callback, self.owner, self.rate = callback, owner, rate
         self.cue_endpoint = cue_endpoint
+        self.post_src = getattr(callback, 'post_src_guard', False) is True
+        # Non-overlapping storage per stream. The native 512 x 4 path
+        # does not allocate full-block scan arrays in the callback.
+        self._mask = np.empty(512*4, dtype=np.bool_)
+        self._magnitude = np.empty(512*4, dtype=np.float32)
         self.generation = getattr(owner, '_audio_generation', 0)
         self.telemetry = owner.audio_cue_telemetry if cue_endpoint else owner.audio_telemetry
+
+    @staticmethod
+    def _round_peaks(out, magnitude, mask):
+        # Same smooth knee for every sample, independent of block size
+        # and of the other bus. Slope 1 at .98, tends to .999. Bound the
+        # argument before division even for corrupt but finite float32.
+        np.greater(magnitude, .98, out=mask)
+        count = int(np.count_nonzero(mask))
+        np.minimum(magnitude, 2., out=magnitude, where=mask)
+        np.subtract(magnitude, .98, out=magnitude, where=mask)
+        np.divide(magnitude, .019, out=magnitude, where=mask)
+        np.tanh(magnitude, out=magnitude, where=mask)
+        np.multiply(magnitude, .019, out=magnitude, where=mask)
+        np.add(magnitude, .98, out=magnitude, where=mask)
+        np.copysign(magnitude, out, out=out, where=mask)
+        return count
 
     def _retired(self):
         return (getattr(self.owner, '_closing', False)
@@ -173,12 +259,16 @@ class DeviceCallback:
             out.fill(0)
             meter.quiesced += 1
             return
-        original = None
+        original = source = None
+        audition = False
+        peak = final_peak = 0.
+        over = 0
         try:
             original = getattr(self.owner, 'diagnostic_original', None) if not self.cue_endpoint else None
             if original is not None:
                 # The performance clock is paused during this independent
                 # audition. MIDI is gated by the diagnostics dialog too.
+                audition = True
                 self.owner.engine.apply_pending()
                 if original.failed or original.output_complete:
                     out.fill(0)
@@ -187,16 +277,34 @@ class DeviceCallback:
                     original.render(out)
             else:
                 self.callback(out, frames, time_info, status)
-            finite = np.isfinite(out)
-            if not finite.all():
-                meter.nonfinite += int(out.size - np.count_nonzero(finite))
+                if self.post_src and frames:
+                    source = self.callback
+            if out.size <= self._mask.size and out.dtype == np.float32:
+                mask = self._mask[:out.size].reshape(out.shape)
+                magnitude = self._magnitude[:out.size].reshape(out.shape)
+            else:  # Nonstandard host sizes; never truncate a block.
+                mask = np.empty(out.shape, dtype=np.bool_)
+                magnitude = np.empty_like(out)
+            np.isfinite(out, out=mask)
+            if not mask.all():
+                meter.nonfinite += int(out.size - np.count_nonzero(mask))
                 np.nan_to_num(out, copy=False, nan=0, posinf=0, neginf=0)
-            magnitude = np.abs(out)
-            peak = float(np.max(magnitude, initial=0))
+            np.abs(out, out=magnitude)
+            peak = final_peak = float(np.max(magnitude, initial=0))
             meter.peak = max(meter.peak, peak)
             if peak > 1:
-                meter.over_one += int(np.count_nonzero(magnitude > 1))
+                np.greater(magnitude, 1, out=mask)
+                over = int(np.count_nonzero(mask))
+                meter.over_one += over
+                for ch in range(min(out.shape[1], len(meter.channel_over))):
+                    meter.channel_over[ch] += int(np.count_nonzero(mask[:, ch]))
+            if source is not None and peak > .98:
+                meter.post_src_samples += self._round_peaks(out, magnitude, mask)
+                final_peak = float(np.max(magnitude, initial=0))
+            if final_peak > 1:
+                meter.hard_clips += int(np.count_nonzero(magnitude > 1))
                 np.clip(out, -1, 1, out=out)
+                final_peak = 1.
                 if original is not None:
                     np.minimum(magnitude, 1, out=magnitude)
             if original is not None:
@@ -207,16 +315,19 @@ class DeviceCallback:
             out.fill(0)
             if original is not None:
                 original.failed = True
+            final_peak = 0.
             meter.exceptions += 1
             meter.last_error = str(exc)
         # The UI may retire this callback while numpy releases the GIL. A
         # block already in flight must not become audible after retirement.
         if self._retired():
             out.fill(0)
+            final_peak = 0.
             meter.quiesced += 1
         elif original is not None:
             if original is not self.owner.diagnostic_original:
                 out.fill(0)  # Stop/Esc while numpy released the GIL.
+                final_peak = 0.
             elif original.finished and not original.failed:
                 original.output_complete = True
         elapsed = time.perf_counter() - started
@@ -229,6 +340,9 @@ class DeviceCallback:
             row[2] = frames
             row[3] = 1.0 if status else 0.0
             meter.slow_count += 1
+        meter.output_peak = max(meter.output_peak, final_peak)
+        gap = False
+        extra = 0.
         if meter.previous_start is not None:
             period = meter.previous_frames / self.rate
             extra = started - meter.previous_start - period
@@ -236,7 +350,24 @@ class DeviceCallback:
                 meter.max_start_gap_seconds = extra
                 meter.max_gap_at_seconds = started - meter.first_start
             if extra >= period:
+                gap = True
                 meter.extra_block_gaps += 1
+        missed = elapsed > frames / self.rate
+        if missed or gap or over:
+            # Optional metadata must never break a native callback or
+            # inspect a mutable engine from a separate CUE thread.
+            decks = None
+            if source is not None:
+                decks = getattr(getattr(self.owner, 'engine', None), 'decks', None)
+            if missed:
+                meter.deadlines.add(meter, started, frames, elapsed, extra, status,
+                                    peak, over, source, audition, decks)
+            if gap:
+                meter.start_gaps.add(meter, started, frames, elapsed, extra, status,
+                                     peak, over, source, audition, decks)
+            if over:
+                meter.overloads.add(meter, started, frames, elapsed, extra, status,
+                                    peak, over, source, audition, decks)
         meter.previous_start, meter.previous_frames = started, frames
         meter.timings[meter.count % len(meter.timings)] = elapsed
         meter.count += 1
@@ -247,7 +378,7 @@ class DeviceCallback:
         meter.rate = self.rate
         meter.seconds += elapsed
         meter.max_seconds = max(meter.max_seconds, elapsed)
-        meter.deadline_misses += int(elapsed > frames / self.rate)
+        meter.deadline_misses += int(missed)
         meter.status_count += int(bool(status))
         meter.underflows += int(bool(getattr(status, 'output_underflow', False)))
 
