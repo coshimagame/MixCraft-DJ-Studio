@@ -49,6 +49,8 @@ from audio_resampling import convert_audio
 
 RATE = 48000
 SMOOTH_FRAMES = 240  # 5 ms at 48 kHz
+# 2 ms to silence at a transport edge. No extra source read or lookahead.
+_STOP_WEIGHTS = (.5 + .5 * np.cos(np.linspace(0., np.pi, 96))).astype(np.float32)[:, None]
 # 2026-12-13 user-approved jog split: the DDJ-RB jog SIDE is a
 # true pitch/tempo nudge, not a position jump. Each signed tick
 # adds a small relative-rate impulse; the bend then decays
@@ -735,7 +737,7 @@ def _new_deck():
                 key_lock=True, cue_preview=False, cue_held=False,
                 nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
                 _read_end=None, _read_rate=1.0, _splice=None, _sync_move=False,
-                _start_fade=0,
+                _start_fade=0, _release=None, _audible=False, _monitored=False,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
 
 # Pass 26 (REAL SYNC): phase alignment constants. The lock corrects
@@ -785,6 +787,9 @@ def _anchored_offset(deck, grid):
 class Engine:
     def __init__(self):
         self.decks = [_new_deck() for _ in range(2)]
+        self._last_mix = np.zeros((2, 2), np.float32)
+        self._last_cue = np.zeros((2, 2), np.float32)
+        self._release_buffer = np.empty((len(_STOP_WEIGHTS), 2), np.float32)
         self.cross = 0.5
         self.master = 1.0   # pass 28: unity start (was 0.8)
         self._cur = dict(cross=0.5, master=1.0)
@@ -1086,6 +1091,12 @@ class Engine:
             # master SET BPM move). They are emitted right after
             # the command's own event, at the same frame, in order.
             extra_events = []
+            if d is not None and d['_audible'] and d['playing'] and (
+                    (action == 'play' and not value) or action == 'cue_jump'
+                    or (action == 'cue_press' and not d['cue_preview'])
+                    or (action == 'cue_release' and d['cue_preview'])):
+                d['_release'] = 0
+                d['_start_fade'] = 0
             if action == 'load':
                 keep = {k: d[k] for k in ('volume','gain','eq_low','eq_mid','eq_high','filter','quantize','key_lock')}
                 d.update(_new_deck()); d.update(keep)
@@ -1366,6 +1377,7 @@ class Engine:
         if self.preview:
             for d, state in zip(self.decks, self.preview[2]):
                 self._clear_splice(d)
+                d.update(_release=None, _audible=False, _monitored=False)
                 d.update(state)
             self.cross = self.preview[3]
             self._cur['cross'] = self.preview[3]
@@ -1658,7 +1670,24 @@ class Engine:
         for di, (d, gain) in enumerate(zip(self.decks, gains)):
             if d['track'] is None or not d['playing']:
                 self._clear_splice(d)
+                offset = d['_release']
+                if offset is not None:
+                    n = min(frames, len(_STOP_WEIGHTS) - offset)
+                    weights = _STOP_WEIGHTS[offset:offset+n]
+                    tail = self._release_buffer[:n]
+                    # Keep the outgoing deck's actual cross/volume/gain.
+                    # Master level and both limiters remain downstream.
+                    np.multiply(weights, self._last_mix[di], out=tail)
+                    out[:n] += tail
+                    if cue is not None and di in self.cue_decks and d['_monitored']:
+                        np.multiply(weights, self._last_cue[di], out=tail)
+                        cue[:n] += tail
+                    else:
+                        d['_monitored'] = False
+                    d['_release'] = offset+n if offset+n < len(_STOP_WEIGHTS) else None
+                d['_audible'] = False
                 continue
+            d['_release'] = None  # restart wins, even within one command batch
             cur = self._deck_cur[di]
             for key in ('volume', 'gain', 'eq_low', 'eq_mid', 'eq_high', 'filter'):
                 cur[key + '_arr'] = _smooth(cur, key, d[key], frames)
@@ -1684,14 +1713,19 @@ class Engine:
                 else:
                     level = (cur['volume_arr'][:n]*cur['gain_arr'][:n])[:,None]
                     deck_mix = block*level
-                if cue is not None and di in self.cue_decks:
-                    if gain_const is not None:
-                        cue[:n] += block * gain_const
-                    else:
-                        cue[:n] += block * cur['gain_arr'][:n, None]
-                out[:n] += deck_mix * (gain[:n] if isinstance(gain, np.ndarray)
-                                       else gain)
+                d['_monitored'] = cue is not None and di in self.cue_decks
+                if d['_monitored']:
+                    cue_mix = block * (gain_const if gain_const is not None
+                                       else cur['gain_arr'][:n, None])
+                    cue[:n] += cue_mix
+                    self._last_cue[di] = cue_mix[-1]
+                contribution = deck_mix * (gain[:n] if isinstance(gain, np.ndarray)
+                                           else gain)
+                out[:n] += contribution
+                self._last_mix[di] = contribution[-1]
+                d['_audible'] = True
             if not d['playing']:
+                d['_audible'] = False
                 self._clear_splice(d)
         if cue is not None:
             cue[:] = _soft_limit(cue.astype('float32', copy=False))
