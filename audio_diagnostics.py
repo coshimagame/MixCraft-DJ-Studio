@@ -86,7 +86,7 @@ class _BlockHistory:
         row[1] = meter.frames
         row[2] = frames
         row[3] = elapsed
-        row[4] = extra
+        row[4] = max(0., extra)
         row[5] = bool(status)
         row[6] = peak
         row[7] = over

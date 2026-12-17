@@ -107,6 +107,31 @@ def test_original_and_non_src_paths_preserve_near_full_scale_and_safety_clamp(au
         assert win.diagnostic_original.receipt()['channel_peaks'] == [1., 1.]
 
 
+def test_near_ceiling_and_nonfinite_with_guard_and_reused_scratch():
+    win = owner()
+    samples = np.array([[np.nan, np.inf, -np.inf, .98],
+                        [-.98, -.981, -.99, -.997],
+                        [.99, .998, -1.02, np.finfo(np.float32).max]], np.float32)
+
+    def fill(out, *_):
+        out[:] = samples
+    fill.post_src_guard = True
+    cb = diag.DeviceCallback(fill, win, 44100)
+    out = np.empty_like(samples)
+    with np.errstate(over='raise', invalid='raise'):
+        cb(out, len(out), None, None)
+    assert np.isfinite(out).all() and np.max(np.abs(out)) < 1
+    np.testing.assert_array_equal(out[0, :3], 0)
+    assert out[0, 3] == samples[0, 3] and out[1, 0] == samples[1, 0]
+    assert np.all(np.diff(out[1]) < 0)
+    assert win.audio_telemetry.nonfinite == 3
+    assert win.audio_telemetry.over_one == 2
+    assert win.audio_telemetry.exceptions == win.audio_telemetry.hard_clips == 0
+    samples.fill(.15)
+    cb(out, len(out), None, None)
+    np.testing.assert_array_equal(out, samples)
+
+
 def test_fault_histories_survive_slow_ring_churn_and_report_wrap(monkeypatch):
     win = owner()
     # One 12 ms callback, one 30 ms start interval, then 600 slow (3 ms)

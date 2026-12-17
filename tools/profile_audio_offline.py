@@ -47,7 +47,8 @@ def main():
                              .2*np.sin(2*np.pi*997*t) + .04*rng.standard_normal(len(t)))).astype('float32')
     track = engine.Track('generated CPU probe', audio, np.zeros(1), 120, 1)
 
-    def run_case(rate, frames, stretch, moving=False, blocks=600, profile=None):
+    def run_case(rate, frames, stretch, moving=False, blocks=600, profile=None,
+                 boundary=False, inject_step=False):
         eng = engine.Engine()
         eng.auto_sync = False
         eng.cue_decks = {0, 1}
@@ -59,10 +60,23 @@ def main():
             cue = np.empty((n, 2), np.float32)
             out[:, :2] = eng.render(n, cue)
             out[:, 2:] = cue
+            if inject_step:
+                # Worst-case probe. Replace CUE R after the mixer with a
+                # limited pulse in every block. Never use a real output.
+                out[:, 3] = 0.
+                out[128:360, 3] = .98
         callback = converter(render, engine.RATE, rate, 4) if rate != engine.RATE else render
+        if boundary:
+            from types import SimpleNamespace
+            from audio_diagnostics import DeviceCallback, AudioTelemetry
+            meter = AudioTelemetry()
+            callback = DeviceCallback(callback, SimpleNamespace(audio_telemetry=meter, engine=eng), rate)
         out = np.empty((frames, 4), np.float32)
         for _ in range(40):
             callback(out, frames, None, None)
+        if boundary:
+            warm_over = meter.over_one
+            warm_knee = meter.post_src_samples
         elapsed = []
         if profile is not None:
             profile.enable()
@@ -80,7 +94,15 @@ def main():
         assert np.isfinite(out).all()
         assert all(d['position'] > 0 for d in eng.decks)
         budget = frames / rate * 1000
+        if boundary:
+            assert not meter.exceptions and not meter.nonfinite and not meter.hard_clips
+            assert meter.output_peak <= 1 and meter.count == blocks + 40
+            if inject_step:
+                assert meter.over_one > warm_over and meter.post_src_samples > warm_knee
         return dict(output_rate=rate, frames=frames, decks=2, key_lock=True, tempo_changed=stretch,
+                    device_boundary=boundary, inject_step=inject_step,
+                    raw_over=(meter.over_one - warm_over) if boundary else None,
+                    knee_samples=(meter.post_src_samples - warm_knee) if boundary else None,
                     moving_controls=moving, blocks=blocks, budget_ms=budget,
                     mean_ms=float(np.mean(elapsed)), p50_ms=float(np.percentile(elapsed, 50)),
                     p99_ms=float(np.percentile(elapsed, 99)), max_ms=max(elapsed),
@@ -104,6 +126,17 @@ def main():
                     results.append(dict(implementation=name, repeat=repeat, **run_case(*case)))
     finally:
         engine._TimeStretcher, engine._OnePole = current
+    # Measure the complete final wrapper under normal controls and a
+    # repeated transient. Keep this separate from the DSP A/B comparison.
+    boundary_cases = []
+    for repeat in range(3):
+        order = [False, True] if repeat % 2 == 0 else [True, False]
+        for inject in order:
+            for boundary in order:
+                sample = run_case(44100, 512, True, True, blocks=400,
+                                  boundary=boundary, inject_step=inject)
+                boundary_cases.append(dict(repeat=repeat, **sample))
+                print('FINAL512', json.dumps(boundary_cases[-1]))
     profile = cProfile.Profile()
     run_case(44100, 256, True, True, blocks=300, profile=profile)
     hot = []
@@ -117,7 +150,7 @@ def main():
                   python=platform.python_version(), platform=platform.platform(),
                   checkout_sha=os.environ.get('GITHUB_SHA'),
                   source_sha=os.environ.get('MIXABLE_SOURCE_SHA'), cases=results, hot_functions=hot,
-                  device_access=access)
+                  boundary_cases=boundary_cases, device_access=access)
     dest = ROOT / 'artifacts/cpu/audio-cpu.json'
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(report, indent=2), encoding='utf-8')
