@@ -98,7 +98,12 @@ class _NativeRateCallback:
     routing and WAV recording. Rational phase and FIR history survive
     arbitrary hardware block sizes; no block-local stretching or drift.
     """
+    # Only the final device wrapper uses this flag. Raw conversion, the
+    # recorder tap and independent original auditions stay unprocessed.
+    post_src_guard = True
+
     def __init__(self, callback, source_rate, device_rate, channels):
+        self.render_seconds = self.src_seconds = 0.0
         if not 0 < device_rate < source_rate:
             raise ValueError('expected a lower positive device rate')
         self.callback = callback
@@ -159,11 +164,14 @@ class _NativeRateCallback:
     def __call__(self, outdata, frames, time_info, status):
         if frames == 0:
             return
+        started = time.perf_counter()
         phase = self.phase
         end = self.phase + frames * self.step
         count, self.phase = divmod(end, self.den)
         block = np.empty((count, self.channels), np.float32)
+        before_render = time.perf_counter()
         self.callback(block, count, time_info, status)
+        after_render = time.perf_counter()
         data = np.concatenate((self.history, block), axis=0)
         base, rows = self._layout(phase, frames, count)
         windows = sliding_window_view(data, self.taps, axis=0)
@@ -171,6 +179,8 @@ class _NativeRateCallback:
                              rows, optimize=True)
         outdata[:] = filtered[base]
         self.history = data[-(self.taps - 1):].copy()
+        self.render_seconds = after_render - before_render
+        self.src_seconds = (before_render - started) + (time.perf_counter() - after_render)
 
 # ---------------------------------------------------------------------------
 # UI palette — rekordbox-style dark theme (second pass, 2026-11-26).

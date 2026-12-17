@@ -258,10 +258,10 @@ class AudioDiagnosticDialog(QDialog):
         owner = self.owner
         receipt = owner.last_original
         text = self.trtext(
-            '{channels} ch | MIDI {midi} | Peak {peak:.6f} | Status {status_count} | Errors {callback_exceptions}\n'
+            '{channels} ch | MIDI {midi} | Peak {peak:.6f} → {output_peak:.6f} | Hard clips {hard_clipped_samples} | Status {status_count} | Errors {callback_exceptions}\n'
             'Invalid samples {nonfinite_samples} | Over range {over_full_scale_samples} | '
             'Gaps ≥1 block {extra_block_gap_count} | Longest extra gap {max_extra_callback_start_gap_ms:.2f} ms',
-            '{channels} ch｜MIDI {midi}｜ピーク {peak:.6f}｜状態通知 {status_count}｜例外 {callback_exceptions}\n'
+            '{channels} ch｜MIDI {midi}｜ピーク {peak:.6f} → {output_peak:.6f}｜強制クリップ {hard_clipped_samples}｜状態通知 {status_count}｜例外 {callback_exceptions}\n'
             '非有限値 {nonfinite_samples}｜過大入力 {over_full_scale_samples}｜'
             '1ブロック以上の遅れ {extra_block_gap_count}｜最大の遅れ {max_extra_callback_start_gap_ms:.2f} ms'
         ).format(channels=getattr(stream, 'channels', '?'),
