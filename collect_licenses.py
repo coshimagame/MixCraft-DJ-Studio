@@ -8,7 +8,7 @@ import sys
 def collect(destination):
     root=Path(destination);root.mkdir(parents=True,exist_ok=True)
     manifest=[]
-    for name in ['PySide6-Essentials','shiboken6','numpy','scipy','sounddevice','soundfile','cffi','pycparser','typing-extensions','pyinstaller']:
+    for name in ['PySide6-Essentials','shiboken6','numpy','scipy','sounddevice','soundfile','cffi','pycparser','typing-extensions','pyinstaller','mido','python-rtmidi']:
         d=distribution(name)
         notices=[]
         for f in d.files or []:
