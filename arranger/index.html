@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="ja">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src data:; media-src blob:"
+  />
+  <title>MixAble • SET EDITOR</title>
+  <link rel="stylesheet" href="studio.css" />
+  <body>
+    <header>
+      <div class="brand">
+        <svg
+          width="40"
+          height="30"
+          viewBox="0 0 40 30"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3.6"
+        >
+          <path d="M2 21V9m7 18V3m7 18V9m7 16V5m7 22V3m7 18V9" /></svg
+        >MixAble
+      </div>
+      <div class="sub">SET EDITOR</div>
+      <div class="right">
+        <button id="undo" title="取り消す (Ctrl+Z)">↶</button
+        ><button id="open">開く</button><button id="save">保存</button
+        ><button id="export" class="lime">書き出し ↗</button>
+      </div>
+    </header>
+    <main>
+      <div class="transport">
+        <div class="group">
+          <button id="stop" title="先頭に戻る">■</button
+          ><button id="play" class="lime" title="再生・一時停止 (Space)">
+            ▶
+          </button>
+        </div>
+        <div class="timer">
+          <b id="now">00:00</b> <small id="length"></small>
+        </div>
+        <div class="tempo">
+          <label for="tempo">SET BPM</label
+          ><input
+            id="tempo"
+            type="number"
+            min="70"
+            max="180"
+            step=".1"
+            value="122"
+          />
+        </div>
+        <label class="lock"
+          ><input id="lock" type="checkbox" checked /> KEY LOCK</label
+        >
+        <div class="right monitor">
+          <span>MONITOR</span
+          ><input
+            aria-label="モニター音量"
+            id="vol"
+            type="range"
+            min="0"
+            max="1"
+            step=".01"
+            value=".55"
+          /><canvas id="meter" width="124" height="18"></canvas>
+        </div>
+      </div>
+      <section class="timeline">
+        <div class="bar">
+          <b>ARRANGEMENT</b><span id="summary"></span>
+          <div class="right">
+            <button id="whole" class="on">全体</button
+            ><button id="zoom">つなぎを拡大</button>
+          </div>
+        </div>
+        <div class="lcd">
+          <canvas
+            id="wave"
+            aria-label="デッキ A B の波形。クリックで移動"
+          ></canvas>
+        </div>
+        <div class="bar lower">
+          <span id="message" role="status"></span
+          ><button id="preview">▶ つなぎを試聴</button>
+        </div>
+      </section>
+      <div class="panels">
+        <section class="list">
+          <div class="bar">
+            <b>SET LIST</b><span id="count"></span>
+            <div class="right">
+              <button id="xml">rekordbox XML</button
+              ><button id="add" class="lime">＋ 曲を追加</button>
+            </div>
+          </div>
+          <div class="row label">
+            <span>#</span><span>TRACK</span><span class="mini">WAVEFORM</span
+            ><span>BPM</span><span>KEY</span><span>TIME</span>
+          </div>
+          <div id="tracks"></div>
+          <div class="bar bottom">
+            <button id="up">↑</button><button id="down">↓</button
+            ><button id="remove">曲を外す</button>
+            <div class="right">
+              <button id="clear">全消去</button><button id="demo">デモ</button>
+            </div>
+          </div>
+        </section>
+        <section class="edit">
+          <div class="bar"><b>CLIP EDIT</b><span id="clip"></span></div>
+          <div class="inputs">
+            <label
+              >原曲 BPM<input
+                id="bpm"
+                type="number"
+                min="40"
+                max="250"
+                step=".01" /></label
+            ><label
+              >頭出し 秒<input
+                id="cue"
+                type="number"
+                min="0"
+                step=".001" /></label
+            ><label>長さ 小節<input id="bars" type="number" min="1" /></label
+            ><label
+              >音量 dB<input
+                id="gain"
+                type="number"
+                min="-24"
+                max="6"
+                step=".5"
+            /></label>
+          </div>
+          <div class="controls">
+            <div class="line">
+              <span id="pair"></span><span id="actual"></span>
+            </div>
+            <div id="options"></div>
+            <label class="line"
+              ><span>低音の交代</span
+              ><input type="range" min="10" max="90" step="5" id="swap" /><span
+                id="swaptxt"
+              ></span
+            ></label>
+          </div>
+        </section>
+      </div>
+      <footer>
+        <span>MW-FACTORY　/　MIXABLE　・　OFFLINE</span
+        ><span>4 / 4　　44.1 kHz　　STEREO</span>
+      </footer>
+    </main>
+    <input
+      type="file"
+      hidden
+      id="files"
+      multiple
+      accept="audio/*,.flac,.wav,.mp3,.m4a,.ogg"
+    />
+    <input type="file" hidden id="project" accept=".json" />
+    <input type="file" hidden id="metadata" accept=".xml" />
+    <dialog id="outputs">
+      <div class="bar">
+        <b>EXPORT</b><button class="right" id="close">×</button>
+      </div>
+      <p>完成音源を保存</p>
+      <button data-mode="mix">ステレオミックス　WAV</button>
+      <p>Live 10 用に分けて保存</p>
+      <button data-mode="A">Deck A　WAV</button>
+      <button data-mode="B">Deck B　WAV</button>
+      <p>
+        両方を同じ位置から別トラックに配置します。自動ワープをオフにしてください。音量と低音処理は反映済みです。
+      </p>
+      <button id="plan">編集プロジェクト　JSON</button>
+      <p>
+        JSON は元の音源を含みません。付属の変換ツールで Live
+        テンプレートへ反映できます。デモは WAV 専用です。
+      </p>
+      <div id="size"></div>
+    </dialog>
+    <dialog id="busy">
+      <b id="task"></b><progress max="1"></progress
+      ><button id="cancel">中止</button>
+    </dialog>
+    <script src="audio.js"></script>
+    <script src="editor.js"></script>
+    <script src="io.js"></script>
+  </body>
+</html>

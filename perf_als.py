@@ -75,7 +75,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import als_writer
-import performance
 
 AlsError = als_writer.AlsError
 _set_value = als_writer._set_value
@@ -160,7 +159,7 @@ DECK_TARGETS = {
 # Pass 34: 書き出し時にデッキトラックの静的値 (Manual) を戻す
 # ニュートラル値。値域は pass 28 の素の値域: 音量 / GAIN / EQ は
 # 振幅 (1.0 = 0 dB)、フィルターカットオフは Hz (中央 = 全開は
-# performance._filter_hz(0.5) = 20000 Hz を実行時に解決)、
+# performance._filter_hz(0.5) と同じ 20000 Hz)、
 # FilterType は 0 = LP。
 STATIC_NEUTRALS = (
     ("volume", 1.0),
@@ -168,7 +167,7 @@ STATIC_NEUTRALS = (
     ("eq_low", 1.0),
     ("eq_mid", 1.0),
     ("eq_high", 1.0),
-    ("filter", None),
+    ("filter", 20000.0),
     ("filter_type", 0),
 )
 
@@ -191,8 +190,6 @@ def _neutralise_statics(track, keep_filter_type=False):
     for key, neutral in STATIC_NEUTRALS:
         if key == "filter_type" and keep_filter_type:
             continue
-        if key == "filter":
-            neutral = performance._filter_hz(0.5)
         param = _param(track, DECK_TARGETS[key])
         if param is None:
             continue
@@ -841,6 +838,7 @@ def generate(base_path, events_source, out_path, set_bpm=None,
     grids は {パス: {'beat_offset','bar_offset'}} (pass 28 の
     小節合わせ用)。CLI からは渡らないので、その場合は小節
     合わせなし (従来通り) で書き出す。"""
+    import performance  # Keep offline plan injection free of DSP dependencies.
     events = performance.load_events(events_source)
     paths = []
     for event in events:
@@ -897,6 +895,7 @@ def _save_events_copy(events, out_path):
     """書き出しと対になるジャーナルのコピーを保存し、その
     パスを返す。失敗しても書き出し自体は成功扱い (None)。"""
     try:
+        import performance
         target = _events_copy_path(out_path)
         Path(target).write_text(json.dumps(
             {"schema": 1, "sample_rate": performance.RATE,
