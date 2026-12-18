@@ -153,6 +153,7 @@ class AudioTelemetry:
         self.overloads = _BlockHistory()
         self.channel_over = [0] * 4
         self.post_src_samples = self.hard_clips = 0
+        self.late_fades = 0
         self.output_peak = 0.0
         self.first_start = None
         self.last_error = ''
@@ -211,6 +212,7 @@ class AudioTelemetry:
                     over_full_scale_samples=self.over_one, peak=self.peak,
                     post_src_knee_samples=self.post_src_samples,
                     hard_clipped_samples=self.hard_clips, output_peak=self.output_peak,
+                    late_callback_fades=self.late_fades,
                     callback_exceptions=self.exceptions,last_error=self.last_error,
                     quiesced_callbacks=self.quiesced)
 
@@ -233,6 +235,14 @@ class DeviceCallback:
                  wide[:self._scan_frames*ch].reshape(-1, ch))
             for ch in (2, 4)
         }
+        # 5 ms raised-cosine fade-in used only when this callback
+        # starts at least one whole period late: the driver has
+        # then repeated or dropped a block, and the seam between
+        # that repeated block and this one is heard as a click /
+        # short beep. Fading this block in softens the seam.
+        fade = max(1, int(round(rate * 0.005))) if rate else 1
+        self._late_ramp = (0.5 - 0.5 * np.cos(
+            np.pi * np.arange(fade, dtype=np.float64) / fade)).astype(np.float32)
         self.generation = getattr(owner, '_audio_generation', 0)
         self.telemetry = owner.audio_cue_telemetry if cue_endpoint else owner.audio_telemetry
 
@@ -269,6 +279,13 @@ class DeviceCallback:
             return
         original = source = None
         audition = False
+        late = False
+        # time_info is None only for synthetic/offline calls, which
+        # have no DAC clock and no repeated block to soften.
+        if (time_info is not None and meter.previous_start is not None
+                and meter.previous_frames):
+            period = meter.previous_frames / self.rate
+            late = started - meter.previous_start - period >= period
         peak = final_peak = 0.
         over = 0
         try:
@@ -334,6 +351,10 @@ class DeviceCallback:
             final_peak = 0.
             meter.exceptions += 1
             meter.last_error = str(exc)
+        if late and not audition and len(out):
+            n = min(len(out), len(self._late_ramp))
+            out[:n] *= self._late_ramp[:n, None]
+            meter.late_fades += 1
         # The UI may retire this callback while numpy releases the GIL. A
         # block already in flight must not become audible after retirement.
         if self._retired():
