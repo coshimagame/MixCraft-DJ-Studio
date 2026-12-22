@@ -76,11 +76,12 @@ def prepare_original(path, output_rate):
 class _BlockHistory:
     """One bounded ring per fault type. Expand only on manual snapshots."""
     def __init__(self):
-        self.rows = np.zeros((128, 13), dtype=np.float64)
+        self.rows = np.zeros((128, 16), dtype=np.float64)
         self.count = 0
 
     def add(self, meter, started, frames, elapsed, extra, status, peak, over,
-            source, original, decks):
+            source, original, decks, dac_extra=None, dac_at=None,
+            status_flags=0):
         row = self.rows[self.count % len(self.rows)]
         row[0] = started - meter.first_start
         row[1] = meter.frames
@@ -102,6 +103,12 @@ class _BlockHistory:
                              | int(bool(deck.get('key_lock'))) << 1
                              | int(bool(deck.get('sync'))) << 2)
             row[11+i] = flags
+        # DAC-clock evidence, kept separate from the wall-clock start
+        # gap: a late callback start alone does not prove the DAC
+        # repeated or dropped a block. -1e9 marks "not reported".
+        row[13] = dac_extra if dac_extra is not None else -1e9
+        row[14] = dac_at if dac_at is not None else -1e9
+        row[15] = status_flags
         self.count += 1
 
     def snapshot(self):
@@ -122,7 +129,17 @@ class _BlockHistory:
                                peak=float(r[6]), over_full_scale_samples=int(r[7]),
                                render_ms=float(r[8]*1000) if r[8] >= 0 else None,
                                src_ms=float(r[9]*1000) if r[9] >= 0 else None,
-                               original=bool(r[10]), deck_a=state(r[11]), deck_b=state(r[12])))
+                               original=bool(r[10]), deck_a=state(r[11]), deck_b=state(r[12]),
+                               dac_extra_gap_ms=(float(r[13]*1000)
+                                                 if r[13] > -1e8 else None),
+                               dac_at_seconds=(float(r[14])
+                                               if r[14] > -1e8 else None),
+                               status_detail=dict(
+                                   input_underflow=bool(int(r[15]) & 1),
+                                   input_overflow=bool(int(r[15]) & 2),
+                                   output_underflow=bool(int(r[15]) & 4),
+                                   output_overflow=bool(int(r[15]) & 8),
+                                   priming_output=bool(int(r[15]) & 16))))
         return dict(total=count, dropped=dropped, events=events)
 
 
@@ -153,11 +170,15 @@ class AudioTelemetry:
         self.overloads = _BlockHistory()
         self.channel_over = [0] * 4
         self.post_src_samples = self.hard_clips = 0
+        self.late_fades = 0
+        self.late_callbacks = 0
         self.output_peak = 0.0
         self.first_start = None
         self.last_error = ''
         self.previous_start = None
         self.previous_frames = 0
+        self.first_dac_time = None
+        self.previous_dac_time = None
         self.max_start_gap_seconds = 0.0
         self.max_gap_at_seconds = None
         self.extra_block_gaps = 0
@@ -211,12 +232,17 @@ class AudioTelemetry:
                     over_full_scale_samples=self.over_one, peak=self.peak,
                     post_src_knee_samples=self.post_src_samples,
                     hard_clipped_samples=self.hard_clips, output_peak=self.output_peak,
+                    late_callback_fades=self.late_fades,
+                    late_callbacks=self.late_callbacks,
                     callback_exceptions=self.exceptions,last_error=self.last_error,
                     quiesced_callbacks=self.quiesced)
 
 
 class DeviceCallback:
     """Wrap the FINAL native-rate output, after any DJ-rate conversion."""
+    _STATUS_NAMES = ('input_underflow', 'input_overflow',
+                     'output_underflow', 'output_overflow',
+                     'priming_output')
     def __init__(self, callback, owner, rate, cue_endpoint=False):
         self.callback, self.owner, self.rate = callback, owner, rate
         self.cue_endpoint = cue_endpoint
@@ -233,6 +259,26 @@ class DeviceCallback:
                  wide[:self._scan_frames*ch].reshape(-1, ch))
             for ch in (2, 4)
         }
+        # 5 ms raised-cosine crossfade, applied ONLY when a callback
+        # starts at least one whole period late AND the driver reports
+        # output_underflow: a late start alone does not prove the DAC
+        # repeated or dropped a block, and fading to zero on time
+        # evidence alone would itself create a step (review of PR
+        # #31: constant 0.5 became 0.5 -> 0 at the block head, plus a
+        # second step when a 64/128-frame block truncated the ramp).
+        # The crossfade therefore starts from the previous block's
+        # last frame, continues across short blocks until the ramp
+        # completes, and the reported output peak is recomputed from
+        # the faded samples.
+        fade = max(1, int(round(rate * 0.005))) if rate else 1
+        self._late_ramp = (0.5 - 0.5 * np.cos(
+            np.pi * np.arange(fade, dtype=np.float64) / fade)).astype(np.float32)
+        self._fade_pos = fade  # >= len(ramp): inactive
+        self._fade_from = np.zeros(4, dtype=np.float32)
+        self._fade_tmp = np.empty((fade, 4), dtype=np.float32)
+        self._fade_inv = np.empty(fade, dtype=np.float32)
+        self._prev_last = np.zeros(4, dtype=np.float32)
+        self._have_prev = False
         self.generation = getattr(owner, '_audio_generation', 0)
         self.telemetry = owner.audio_cue_telemetry if cue_endpoint else owner.audio_telemetry
 
@@ -269,6 +315,34 @@ class DeviceCallback:
             return
         original = source = None
         audition = False
+        late = False
+        # time_info is None only for synthetic/offline calls, which
+        # have no DAC clock and no repeated block to soften.
+        if (time_info is not None and meter.previous_start is not None
+                and meter.previous_frames):
+            period = meter.previous_frames / self.rate
+            late = started - meter.previous_start - period >= period
+        if late:
+            meter.late_callbacks += 1
+        status_flags = 0
+        for bit, name in enumerate(self._STATUS_NAMES):
+            if getattr(status, name, False):
+                status_flags |= 1 << bit
+        dac_time = getattr(time_info, 'outputBufferDacTime', None)
+        try:
+            dac_time = float(dac_time)
+        except (TypeError, ValueError):
+            dac_time = None
+        if dac_time is not None and not np.isfinite(dac_time):
+            dac_time = None
+        dac_extra = dac_at = None
+        if dac_time is not None:
+            if meter.first_dac_time is None:
+                meter.first_dac_time = dac_time
+            dac_at = dac_time - meter.first_dac_time
+            if meter.previous_dac_time is not None and meter.previous_frames:
+                dac_extra = (dac_time - meter.previous_dac_time
+                             - meter.previous_frames / self.rate)
         peak = final_peak = 0.
         over = 0
         try:
@@ -334,6 +408,38 @@ class DeviceCallback:
             final_peak = 0.
             meter.exceptions += 1
             meter.last_error = str(exc)
+        channels = out.shape[1] if out.ndim == 2 else 0
+        if audition:
+            self._fade_pos = len(self._late_ramp)  # receipt stays exact
+        elif (late and status_flags & 4 and self._have_prev
+                and channels in (2, 4) and len(out)):
+            # Evidence of DAC starvation, not time alone. Restarting
+            # from the previous audible frame keeps the head continuous
+            # even if a fade was already in progress.
+            self._fade_from[:] = self._prev_last
+            self._fade_pos = 0
+            meter.late_fades += 1
+        if self._fade_pos < len(self._late_ramp) and channels in (2, 4) and len(out):
+            n = min(len(out), len(self._late_ramp) - self._fade_pos)
+            ramp = self._late_ramp[self._fade_pos:self._fade_pos + n]
+            inv = self._fade_inv[:n]
+            np.subtract(1., ramp, out=inv)
+            tmp = self._fade_tmp[:n, :channels]
+            np.multiply(inv[:, None], self._fade_from[:channels], out=tmp)
+            block = out[:n]
+            np.multiply(block, ramp[:, None], out=block)
+            np.add(block, tmp, out=block)
+            self._fade_pos += n
+            # Actual post-fade peak, rescanned with the fixed buffers
+            # (rare path: only while a fade is running).
+            final_peak = 0.
+            flags, single, wide = self._scan[channels]
+            values = single if out.dtype == np.float32 else wide
+            for start in range(0, len(out), self._scan_frames):
+                part = out[start:start + self._scan_frames]
+                magnitude = values[:len(part)]
+                np.abs(part, out=magnitude)
+                final_peak = max(final_peak, float(np.max(magnitude, initial=0)))
         # The UI may retire this callback while numpy releases the GIL. A
         # block already in flight must not become audible after retirement.
         if self._retired():
@@ -377,13 +483,21 @@ class DeviceCallback:
                 decks = getattr(getattr(self.owner, 'engine', None), 'decks', None)
             if missed:
                 meter.deadlines.add(meter, started, frames, elapsed, extra, status,
-                                    peak, over, source, audition, decks)
+                                    peak, over, source, audition, decks,
+                                    dac_extra, dac_at, status_flags)
             if gap:
                 meter.start_gaps.add(meter, started, frames, elapsed, extra, status,
-                                     peak, over, source, audition, decks)
+                                     peak, over, source, audition, decks,
+                                     dac_extra, dac_at, status_flags)
             if over:
                 meter.overloads.add(meter, started, frames, elapsed, extra, status,
-                                    peak, over, source, audition, decks)
+                                    peak, over, source, audition, decks,
+                                    dac_extra, dac_at, status_flags)
+        if dac_time is not None:
+            meter.previous_dac_time = dac_time
+        if len(out) and channels in (2, 4):
+            self._prev_last[:channels] = out[-1]
+            self._have_prev = True
         meter.previous_start, meter.previous_frames = started, frames
         meter.timings[meter.count % len(meter.timings)] = elapsed
         meter.count += 1
