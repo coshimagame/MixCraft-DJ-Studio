@@ -475,6 +475,12 @@ class MidiController:
         intent = translate(*message)
         if intent is None:
             return
+        session = getattr(self.window, '_edit_session', None)
+        if session is not None:
+            if intent[0] in ('browse', 'load_row', 'pad', 'jog_side', 'jog_top',
+                              'knob', 'volume', 'master', 'tempo'):
+                self._queue.append((self._generation, ('edit', session, intent)))
+            return
         if intent[0] in GUI_KINDS:
             self._queue.append((self._generation, intent))
         else:
@@ -550,6 +556,13 @@ class MidiController:
         """One GUI-lane gesture, on the window's tick thread."""
         kind = intent[0]
         window = self.window
+        session = getattr(window, '_edit_session', None)
+        if kind == 'edit':
+            if session is intent[1]:
+                window.set_editor.hardware(intent[2])
+            return
+        if session is not None:
+            return
         if kind == 'monitor':
             window.toggle_monitor(intent[1])
         elif kind == 'browse':

@@ -2044,6 +2044,8 @@ class Window(QMainWindow):
         # audio is retained for caller compatibility; even audio=True does not
         # authorize device initialization during construction.
         self._closing = False
+        self.set_editor = None
+        self._edit_session = None
         self._audio_busy = False
         self._audio_close_failed = False
         self._failed_audio_streams = []
@@ -2197,6 +2199,9 @@ class Window(QMainWindow):
         # (MW-FACTORY / OFFLINE / version) are gone — the brand title
         # and the language toggle are all the header carries now.
         header.addStretch()
+        self.editor_button = QPushButton('ARRANGE  /  AUTO MIX')
+        self.editor_button.clicked.connect(self.open_editor)
+        header.addWidget(self.editor_button)
         self.audio_settings_button = QPushButton('')
         self.audio_settings_button.clicked.connect(self.show_audio_diagnostics)
         header.addWidget(self.audio_settings_button)
@@ -2745,6 +2750,8 @@ class Window(QMainWindow):
             sd = self.device_journal.run('audio.import', _import_audio_backend)
 
     def _audio_action_blocked(self):
+        if getattr(self, '_edit_session', None) is not None:
+            return True
         if self._closing or self._audio_busy or self.midi._connecting:
             return True
         if self.device_journal.failure is not None:
@@ -3294,6 +3301,29 @@ class Window(QMainWindow):
                 self.devices.setItemData(
                     row, f"{d['name']}: {state_of(data)}",
                     Qt.ItemDataRole.ToolTipRole)
+    def open_editor(self):
+        if self._edit_session is not None or self._audio_action_blocked():
+            return
+        if self.loading or self.engine.preview is not None or any(d['playing'] for d in self.engine.decks):
+            self._status_fn = lambda lang: ('両デッキを停止し、読込完了を待ってください'
+                                            if lang == 'jp' else 'Stop both decks and wait for loading.')
+            self._apply_status()
+            return
+        from arrangement_ui import SetEditor
+        if self.set_editor is None:
+            self.set_editor = SetEditor(self)
+            self.set_editor.finished.connect(self._editor_finished)
+        # Only a plain token is read on the MIDI receive thread.
+        self._edit_session = object()
+        self.engine.apply_pending()
+        if any(d['playing'] for d in self.engine.decks) or self.engine.preview is not None:
+            self._edit_session = None
+            return
+        self.set_editor.open()
+
+    def _editor_finished(self, result):
+        self._edit_session = None
+
     def show_audio_diagnostics(self):
         from audio_diagnostic_ui import AudioDiagnosticDialog
         self.audio_diagnostic_dialog = AudioDiagnosticDialog(self)
@@ -4835,7 +4865,8 @@ class Window(QMainWindow):
         if getattr(self, '_close_complete', False):
             event.accept()
             return
-        if self._closing or self._audio_busy or self.midi._connecting:
+        if (self._closing or self._audio_busy or self.midi._connecting
+                or self._edit_session is not None):
             event.ignore()
             return
         self._closing = True
