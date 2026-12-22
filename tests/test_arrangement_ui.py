@@ -82,6 +82,10 @@ def test_editing_reuses_the_original_window_and_restores_performance(tmp_path,mo
                 folder = Path(os.environ['MIXABLE_CI_EVIDENCE'])
                 folder.mkdir(parents=True,exist_ok=True)
                 assert editor.grab().save(str(folder/(view+'.png')))
+        editor.model.point('eq_low_A',305.123456789,.5)
+        editor.cursor.setValue(305.123456789)
+        editor.remove.click()
+        assert 305.123456789 not in dict(editor.model.data['envelopes']['eq_low_A'])
         editor.cursor.setValue(80)
         editor.split_button.click()
         assert len(editor.rows)==5

@@ -135,7 +135,15 @@ class WaveLanes(QWidget):
         if not e.model or e.busy:
             return
         x = event.position().x()
-        e.cursor.setValue(e.snap_beat((x-48)/e.scale()))
+        beat = (x-48)/e.scale()
+        if event.position().y() > self.height()-78:
+            points = e.model.data.get('envelopes',{}).get(e.lane_name(),[])
+            if points:
+                near = min(points,key=lambda pt: abs(pt[0]-beat))[0]
+                if abs(near-beat)*e.scale() < 7:
+                    e.cursor.setValue(near)
+                    return
+        e.cursor.setValue(e.snap_beat(beat))
         for i,r in enumerate(self.rects):
             if r.contains(event.position()):
                 e.select(i)
@@ -251,16 +259,18 @@ class SetEditor(QDialog):
         layout.addWidget(self.scroll,1)
         bar = row()
         self.select_clip = combo(bar,[])
+        self.select_clip.setMinimumContentsLength(19)
+        self.select_clip.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.select_clip.setMaximumWidth(212)
         self.select_clip.activated.connect(self.select)
-        self.start = spin(bar,t('Start','開始拍'),0,1e7,0)
+        self.start = spin(bar,t('Start','開始拍'),0,1e7,0,1,4)
         self.length = spin(bar,t('Beats','長さ'),.0001,1e6,4,1,4)
         self.cue = spin(bar,'CUE / s',0,1800,0,.1,4)
         self.gain = spin(bar,'dB',-24,6,0,.5)
         self.apply_button = btn(bar,t('Apply','適用'),self.apply)
         self.dup = btn(bar,t('Duplicate','複製'),self.duplicate)
         bar = row()
-        self.cursor = spin(bar,t('Cursor','カーソル拍'),0,1e7,0)
+        self.cursor = spin(bar,t('Cursor','カーソル拍'),0,1e7,0,1,5)
         self.cursor.valueChanged.connect(self.show_value)
         self.split_button = btn(bar,t('Split','分割'),self.split)
         self.lane = combo(bar,['VOLUME','GAIN','EQ HIGH','EQ MID','EQ LOW','FILTER','MASTER','TEMPO'])
@@ -300,7 +310,8 @@ class SetEditor(QDialog):
 
     def resize_lanes(self,*_):
         area = self.scroll.viewport()
-        self.view.resize(max(280,area.width()-2)*2**self.zoom.currentIndex(), max(322,area.height()-4))
+        self.view.resize(min(32000,max(280,area.width()-2)*2**self.zoom.currentIndex()),
+                         max(322,area.height()-4))
         self.view.update()
 
     def resizeEvent(self,event):
@@ -355,6 +366,7 @@ class SetEditor(QDialog):
             w.setEnabled(bool(self.rows))
         if self.rows:
             t = self.rows[self.index]
+            self.select_clip.setToolTip(self.select_clip.currentText())
             self.fields = dict(start_beats=self.start, length_beats=self.length, cue=self.cue, gain=self.gain)
             self.original = {}
             for name,widget in self.fields.items():
@@ -429,7 +441,15 @@ class SetEditor(QDialog):
         self.index = len(self.rows)-1
 
     def point(self,value):
-        self.model.point(self.lane_name(),self.cursor.value(),value)
+        key = self.lane_name()
+        at = self.cursor.value()
+        # A recorded point can have much higher precision than its displayed beat.
+        points = self.model.data.get('envelopes',{}).get(key,[])
+        if points:
+            near = min(points,key=lambda p: abs(p[0]-at))[0]
+            if abs(near-at) <= .5*10**-self.cursor.decimals():
+                at = near
+        self.model.point(key,at,value)
 
     def settings(self):
         return dict(bars=int(self.bars.currentText()), swap=self.swap.value(),

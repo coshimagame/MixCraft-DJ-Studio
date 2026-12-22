@@ -216,3 +216,19 @@ def test_exclusive_export_rolls_back_only_owned_files(tmp_path, reserved):
         with pytest.raises(FileExistsError):
             bridge.export_arrangement(data, base, target)
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_independently_rounded_warp_end_keeps_interior_points(tmp_path):
+    data = timeline(tmp_path)
+    row = data["tracks"][0]
+    data["tracks"] = [row]
+    row.update(deck="A", start_beats=139.5974812, length_beats=14.99646319,
+               cue=0., warp_points=[(0.,0.), (3.125,6.), (6.296625554,14.99646319)])
+    path = tmp_path/"rounded.als"
+    bridge.export_arrangement(data, template(tmp_path), path)
+    restored = bridge.import_arrangement(path)["tracks"][0]
+    pts = restored["warp_points"]
+    assert len(pts) == 3 and pts[1] == (3.125,6.)
+    assert pts[2][0] == pytest.approx(6.296625554)
+    assert pts[2][1] == pytest.approx(restored["length_beats"], abs=1e-10)
+    assert all(b > a and d > c for (a,c),(b,d) in zip(pts,pts[1:]))

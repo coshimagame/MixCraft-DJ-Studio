@@ -386,13 +386,17 @@ def _read_clip(clip, folder, deck, grids):
     loop = clip.find("Loop")
     offset = float(get(loop, "LoopStart", 0)) + float(get(loop, "StartRelative", 0))
     markers = als_import._warp_markers(clip)
-    if (length <= 0 or offset < markers[0][0] - _EPS
+    if (len(markers) < 2 or length <= 0 or offset < markers[0][0] - _EPS
             or offset + length > markers[-1][0] + _EPS
             or any(b <= a or u <= t for (a, t), (b, u) in zip(markers, markers[1:]))):
         raise ValueError("Trim or warp outside the supported region.")
     cue = _sample(markers, offset)
     local_origin = cue * bpm / 60
-    beats = [offset] + [b for b, _ in markers if offset < b < offset + length] + [offset + length]
+    # Live rounds CurrentStart, CurrentEnd and WarpMarker separately. A
+    # sub-sample discrepancy can put the actual last anchor just *inside*
+    # the clip, then constant extrapolation repeats its source second.
+    # Only the two bounding markers can duplicate the clamped endpoints.
+    beats = [offset] + [b for b, _ in markers[1:-1] if offset < b < offset + length] + [offset + length]
     warp = [(_sample(markers, b), local_origin + b - offset) for b in beats]
     return dict(deck=deck, path=source, title=get(clip, "Name") or Path(source).stem,
                 duration=duration, bpm=bpm, start_beats=start, length_beats=length,
