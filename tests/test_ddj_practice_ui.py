@@ -29,6 +29,7 @@ def test_practice_window_single_input_no_audio_or_leds(tmp_path, monkeypatch):
         assert backend.opened == 1
         assert w.midi.connected and not w.connect_input.isEnabled()
         assert w.disconnect_input.isEnabled()
+        first_rows = [w.setlist_rows.itemAt(i).widget() for i in range(3)]
         for msg in [('cc',6,64,2),('note',6,71,127),('note',0,11,127),
                     ('cc',1,19,42),('cc',1,15,21),('cc',6,31,57),
                     ('note',1,84,127),('cc',0,33,126)]:
@@ -44,6 +45,8 @@ def test_practice_window_single_input_no_audio_or_leds(tmp_path, monkeypatch):
         assert w.decks[1].controls['eq_low'].value() == 21
         assert w.decks[1].volume.value() == 42
         assert 'JOG_SIDE' in w.badge.text()
+        assert all(old.isHidden() for old in first_rows)
+        assert w.setlist_rows.count() == 3
         assert 'nudge' in [e['action'] for e in w.journal.history]
         if os.environ.get('MIXABLE_CI_EVIDENCE'):
             folder = Path(os.environ['MIXABLE_CI_EVIDENCE'])

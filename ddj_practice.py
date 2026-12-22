@@ -149,8 +149,9 @@ def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
             if discarded:
                 self.error = self.error or 'Unprocessed input at disconnect / 切断時に未処理の入力あり'
             self.pending.clear()
-            for i in (0, 1):
-                window.engine.command('play', i, False)
+            for i, deck in enumerate(window.engine.decks):
+                if deck['playing']:
+                    window.engine.command('play', i, False)
             window.engine.apply_pending()
 
     return InputTraining()
@@ -189,6 +190,8 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
             self.trace = (self.data_dir/'ddj-input.jsonl').open('x', encoding='utf8')
             self.midi = make_controller(self, self.trace, backend=backend, now=now)
             self.utility_bar.hide()
+            if hasattr(self, 'editor_button'):
+                self.editor_button.hide()
             self.setlist_open.hide()
             self.audio_settings_button.hide()
             header = self.audio_settings_button.parentWidget().layout()
@@ -203,7 +206,9 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
             self._status_fn = lambda lang: ('DDJ-RB 入力待ち  /  音声・LED出力なし'
                                             if lang == 'jp' else 'DDJ-RB ready  /  Audio and LEDs off')
             self._apply_status()
-            self.cache = None
+            if self.cache is not None:
+                self.cache.db.close()
+                self.cache = None
             load_demo(self)
             for deck in self.decks:
                 deck.setAcceptDrops(False)
@@ -213,7 +218,8 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
             self.timer.start(40)
 
         def _arm_setlist_drops(self):
-            return
+            self.setlist_panel.setAcceptDrops(False)
+            self.setlist_panel.drop_handler = None
 
         def load(self, index, path):
             if path in self.demo:

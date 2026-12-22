@@ -179,3 +179,33 @@ def test_input_probe_releases_without_constructing_midiout(monkeypatch, failure)
     else:
         assert backend.input_only_names() == ["DDJ-RB"]
     assert calls == ["ports","delete"]
+
+
+def test_review_rejects_mixed_sessions_and_missing_actions(tmp_path):
+    from tools.review_ddj_practice import review
+    from device_journal import DeviceJournal
+    from engine import Journal
+    folder = tmp_path/'MixCraftDJStudio'
+    w,b,trace,ms,m = rig()
+    m.journal = DeviceJournal(folder)
+    m.journal.run('midi.import', lambda: b)
+    j = Journal(folder/'sessions'/'single.jsonl')
+    m.connect()
+    for packet in [('note',0,11,127),('cc',0,7,64),('cc',6,31,50)]:
+        ms[0] += 2
+        b.inject(packet)
+    m.pump()
+    m.disconnect()
+    j.drain(w.engine)
+    j.file.close()
+    (folder/'ddj-input.jsonl').write_text(trace.getvalue(),encoding='utf8')
+    report = review(tmp_path)
+    assert report['mapped']=={'play':1, 'knob':1, 'cross':1}
+    assert 'jog_top' in report['missing']
+    rows = j.path.read_text(encoding='utf8').splitlines()
+    j.path.write_text(rows[0]+'\n',encoding='utf8')
+    with pytest.raises(ValueError,match='journal'):
+        review(tmp_path)
+    m.journal.run('audio.import', lambda: None)
+    with pytest.raises(ValueError, match='forbidden'):
+        review(tmp_path)
