@@ -14,6 +14,9 @@ class Inputs(FakeBackend):
         self.names = ['Pioneer DDJ-RB 1']
 
     def input_names(self):
+        pytest.fail('Mixed input and output enumeration forbidden')
+
+    def input_only_names(self):
         self.scans += 1
         return self.names
 
@@ -154,3 +157,25 @@ def test_demo_is_in_memory_and_clock_stops_at_end():
     m.pump()
     assert w.engine.decks[1]['position'] == 480000
     assert not w.engine.decks[1]['playing']
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_input_probe_releases_without_constructing_midiout(monkeypatch, failure):
+    from types import SimpleNamespace
+    from midi_input import MidoBackend
+    calls = []
+    def names():
+        calls.append("ports")
+        if failure:
+            raise OSError("input enumeration failed")
+        return ["DDJ-RB"]
+    simulated = SimpleNamespace(MidiIn=lambda: SimpleNamespace(
+        get_ports=names, delete=lambda: calls.append("delete")))
+    monkeypatch.setitem(sys.modules, "rtmidi", simulated)
+    backend = object.__new__(MidoBackend)
+    if failure:
+        with pytest.raises(OSError):
+            backend.input_only_names()
+    else:
+        assert backend.input_only_names() == ["DDJ-RB"]
+    assert calls == ["ports","delete"]

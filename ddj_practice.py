@@ -144,7 +144,10 @@ def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
                 self.disconnect()
 
         def disconnect(self):
+            discarded = len(self.pending)
             super().disconnect()
+            if discarded:
+                self.error = self.error or 'Unprocessed input at disconnect / 切断時に未処理の入力あり'
             self.pending.clear()
             for i in (0, 1):
                 window.engine.command('play', i, False)
@@ -245,7 +248,8 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
             jp = self.lang == 'jp'
             self.connect_input.setText('MIDI入力を接続' if jp else 'Connect input')
             self.disconnect_input.setText('切断' if jp else 'Disconnect')
-            self.connect_input.setEnabled(not m.attempted and not m.error and not m._faulted)
+            self.connect_input.setEnabled(not m.attempted and not m.error and not m._faulted
+                                          and self.device_journal.failure is None)
             self.disconnect_input.setEnabled(m.connected)
             state = 'IN' if m.connected else 'OFF'
             mode = '無音練習' if jp else 'SILENT'

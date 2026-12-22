@@ -229,6 +229,16 @@ class MidoBackend:
             return []
         return list(self._mido.get_input_names())
 
+    def input_only_names(self):
+        # mido 1.3.3 get_input_names() calls get_devices(), which instantiates
+        # both MidiIn and MidiOut. Keep the exercise strictly on the input side.
+        import rtmidi
+        probe = rtmidi.MidiIn()
+        try:
+            return list(probe.get_ports())
+        finally:
+            probe.delete()
+
     def output_names(self):
         if self._mido is None:
             return []
@@ -347,12 +357,11 @@ class MidiController:
     def _scan(self):
         if not self._connecting:
             raise RuntimeError('MIDI scan requires an explicit connect operation')
-        inputs = self._call('midi.enumerate_inputs', self.backend.input_names)
         if getattr(self, 'input_only', False):
             from ddj_practice import unique_input
-            name = unique_input(inputs)
+            name = unique_input(self._call('midi.enumerate_inputs', self.backend.input_only_names))
         else:
-            name = _find_ddj(inputs)
+            name = _find_ddj(self._call('midi.enumerate_inputs', self.backend.input_names))
         if name is None:
             self._announced = True
             self._announce(False)
