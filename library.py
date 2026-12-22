@@ -64,7 +64,9 @@ def cues_to_clip_plan(track):
     """
     clips, locators = [], []
     for cue in track.get('cues', []):
-        label = cue['name'] or (f"Hot Cue {'ABCDEFGH'[cue['num']]}" if cue['num'] >= 0 else 'Memory Cue')
+        num = cue['num']
+        pad = 'ABCDEFGHIJKLMNOP'[num] if 0 <= num < 16 else str(num+1)
+        label = cue['name'] or (f'Hot Cue {pad}' if num >= 0 else 'Memory Cue')
         entry = dict(name=f"{track.get('title') or ''} – {label}".strip(' –'),
                      start_seconds=cue['start'], loop_end_seconds=cue['end'] if cue['type'] == '4' else None)
         (clips if cue['num'] >= 0 else locators).append(entry)
