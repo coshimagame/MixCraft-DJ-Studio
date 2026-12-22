@@ -4691,16 +4691,22 @@ class Window(QMainWindow):
             # no busy repaint while a deck sits paused.
             if (widget.wave.position != d['position']
                     or widget.wave.track is not d['track']):
-                widget.wave.position = d['position']
                 # 2026-12-17 beep report: both waveform paints in
                 # one 40 ms tick hold the GIL longest exactly when
                 # the user operates controls. Stagger the decks
                 # across ticks (each still repaints every 80 ms;
                 # a track change repaints immediately) so one
                 # tick never paints both. Waveform resolution and
-                # content are unchanged.
+                # content are unchanged. The position is consumed
+                # only when painting: on a skipped tick the stale
+                # position keeps the mismatch alive, so a one-off
+                # stop/seek is painted on the next tick instead of
+                # being lost (PR #31 review). A stopped deck paints
+                # immediately so its final position is never deferred.
                 if (widget.wave.track is not d['track']
+                        or not d['playing']
                         or (self._wave_tick + deck_index) % 2 == 0):
+                    widget.wave.position = d['position']
                     widget.wave.update()
             play_text = i18n.tr('pause' if d['playing'] else 'play', self.lang)
             if widget.play.text() != play_text:
