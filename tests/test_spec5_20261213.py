@@ -205,9 +205,9 @@ def test_nudge_stopped_side_ring_fine_moves_position():
 
 def test_nudge_boundary_discontinuity_vs_position_jump():
     # Offline measurement: max sample-to-sample step across the
-    # gesture boundary. A +10 ms position jump (old side-jog)
-    # steps by a large fraction of full scale; a rate bend is
-    # continuous (only the sine's own slope, slightly steepened).
+    # gesture boundary. Compare the bend to the original hard step at
+    # +10 ms directly in the source. Live top-jog now smooths that edge
+    # too, so it is no longer a proxy for the old side-jog behaviour.
     def boundary_step(command):
         eng = engine_with_tracks()
         eng.command('seek', 0, 5 * RATE)
@@ -215,12 +215,17 @@ def test_nudge_boundary_discontinuity_vs_position_jump():
         before = eng.render(256)[:, 0]
         eng.command(*command)
         after = eng.render(256)[:, 0]
-        return abs(float(after[0]) - float(before[-1]))
+        return abs(float(after[0]) - float(before[-1])), eng
 
-    jump = boundary_step(('jog', 0, 10 * (RATE // 1000)))
-    bend = boundary_step(('nudge', 0, 10))
-    assert bend < 0.05
+    bend, eng = boundary_step(('nudge', 0, 10))
+    start = 5 * RATE + 256
+    pcm = eng.decks[0]['track'].audio[:, 0]
+    jump = abs(float(pcm[start + 480]) - float(pcm[start - 1])) * math.cos(eng.cross * math.pi/2)
+    edge, jogged = boundary_step(('jog', 0, 480))
+    assert bend < 0.05 and edge < 0.05
     assert jump > 5 * bend
+    assert jogged.decks[0]['position'] == start + 480 + 256
+    assert start + 256 < eng.decks[0]['position'] < start + 480 + 256
 
 
 def test_nudge_with_key_lock_keeps_pitch_and_travel():

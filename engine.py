@@ -536,6 +536,12 @@ STRETCH_TOL = 256
 # path switches and automatic sync corrections use this short splice.
 _SPLICE = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, SMOOTH_FRAMES)))[:, None]
 
+# A top jog or HOT CUE moves the transport immediately. Blend only the
+# last post-EQ sample towards the new signal over 1 ms. No old PCM read.
+_PAD_IN = (.5 - .5*np.cos(np.linspace(0., np.pi, RATE // 1000))).astype(np.float32)[:, None]
+_PAD_OUT = 1. - _PAD_IN
+
+
 class _TimeStretcher:
     """Incremental WSOLA state for one deck (pass 33).
 
@@ -734,6 +740,8 @@ def _new_deck():
                 sync_bar=None,
                 key_lock=True, cue_preview=False, cue_held=False,
                 nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
+                _jump=False, _bridge=None, _last_sample=np.zeros(2, np.float32),
+                _bridge_from=np.zeros(2, np.float32),
                 _read_end=None, _read_rate=1.0, _splice=None, _sync_move=False,
                 _start_fade=0,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
@@ -814,6 +822,7 @@ class Engine:
         # monitor state (pass 28) into this set; with no cue
         # buffer requested, rendering costs nothing extra.
         self.cue_decks = set()
+        self._bridge_tmp = np.empty((len(_PAD_IN), 2), np.float32)
 
     def command(self, action, deck=None, value=None):
         self.commands.put((action, deck, value))
@@ -1150,7 +1159,7 @@ class Engine:
                 # (seek / cue_set keep their snap — those are
                 # deliberate jumps).
                 if d['track'] is not None:
-                    self._clear_splice(d)
+                    self._mark_pad_move(d)
                     before = d['position']
                     d['position'] = float(np.clip(
                         d['position'] + float(value), 0,
@@ -1260,7 +1269,7 @@ class Engine:
                     d['cue_preview'] = False
                     d['cue_held'] = False
                     d['nudge_bend'] = 0.0
-                    self._clear_splice(d)
+                    self._mark_pad_move(d)
                     d['position'] = d['hotcues'][int(value)]
                     # Pass 41: a hot cue FIRES — rekordbox starts
                     # playback from the hot cue on the press,
@@ -1519,8 +1528,30 @@ class Engine:
 
     @staticmethod
     def _clear_splice(d):
-        d['_read_end'] = d['_splice'] = None
-        d['_sync_move'] = False
+        d['_read_end'] = d['_splice'] = d['_bridge'] = None
+        d['_sync_move'] = d['_jump'] = False
+
+    @staticmethod
+    def _mark_pad_move(d):
+        # Coalesce all deltas at this block boundary, not the journal events.
+        if d['playing'] and d['_read_end'] is not None:
+            d['_jump'] = True
+
+    def _bridge_pad_move(self, d, block):
+        offset = d['_bridge']
+        if offset is not None:
+            n = min(len(block), len(_PAD_IN) - offset)
+            # Neutral processing can return a read-only view of the source.
+            # Only copy on the short transition. Never modify source PCM.
+            block = block.copy()
+            span = slice(offset, offset+n)
+            tmp = self._bridge_tmp[:n]
+            np.multiply(_PAD_OUT[span], d['_bridge_from'], out=tmp)
+            np.multiply(block[:n], _PAD_IN[span], out=block[:n])
+            np.add(block[:n], tmp, out=block[:n])
+            d['_bridge'] = offset+n if offset+n < len(_PAD_IN) else None
+        d['_last_sample'][:] = block[-1]
+        return block
 
     @staticmethod
     def _blend_splice(d, samples):
@@ -1569,11 +1600,15 @@ class Engine:
             return np.empty((0, 2), np.float32)
         if d['_read_end'] is not None:
             moved = abs(d['position'] - d['_read_end']) > 1e-6
-            if moved and not d['_sync_move']:
+            if moved and d['_jump']:
+                self._clear_splice(d)
+                d['_bridge_from'][:] = d['_last_sample']
+                d['_bridge'] = 0
+            elif moved and not d['_sync_move']:
                 self._clear_splice(d)
             elif moved or stretched != (d['_stretch'] is not None):
                 self._begin_splice(d)
-        d['_sync_move'] = False
+        d['_sync_move'] = d['_jump'] = False
         if stretched:
             block = self._read_deck_stretched(d, frames, rate)
         else:
@@ -1677,6 +1712,7 @@ class Engine:
                 d['_start_fade'] = fade - take
             if n:
                 block = self._process_deck(d, cur, block, n)
+                block = self._bridge_pad_move(d, block)
                 volume_const = cur.get('volume_const')
                 gain_const = cur.get('gain_const')
                 if volume_const is not None and gain_const is not None:
