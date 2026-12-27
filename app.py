@@ -4461,7 +4461,11 @@ class Window(QMainWindow):
         while self.setlist_rows.count():
             item = self.setlist_rows.takeAt(0)
             widget = item.widget()
-            if widget: widget.deleteLater()
+            if widget:
+                # A browse burst can replace rows several times before Qt
+                # processes deferred deletes. Retire each old row immediately.
+                widget.hide()
+                widget.deleteLater()
         if self.setlist_data is None:
             self._arm_setlist_drops()
             return
