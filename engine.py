@@ -51,6 +51,7 @@ RATE = 48000
 SMOOTH_FRAMES = 240  # 5 ms at 48 kHz
 # 2 ms to silence at a transport edge. No extra source read or lookahead.
 _STOP_WEIGHTS = (.5 + .5 * np.cos(np.linspace(0., np.pi, 96))).astype(np.float32)[:, None]
+_RESUME_WEIGHTS = 1. - _STOP_WEIGHTS
 # 2026-12-13 user-approved jog split: the DDJ-RB jog SIDE is a
 # true pitch/tempo nudge, not a position jump. Each signed tick
 # adds a small relative-rate impulse; the bend then decays
@@ -738,6 +739,7 @@ def _new_deck():
                 nudge_bend=0.0, sync_phase_offset=0.0, _stretch=None,
                 _read_end=None, _read_rate=1.0, _splice=None, _sync_move=False,
                 _start_fade=0, _release=None, _audible=False, _monitored=False,
+                _resume=None, _resume_cue=False,
                 _lp_low=None, _lp_high=None, _lp_filter=None, _hp_filter=None)
 
 # Pass 26 (REAL SYNC): phase alignment constants. The lock corrects
@@ -790,6 +792,8 @@ class Engine:
         self._last_mix = np.zeros((2, 2), np.float32)
         self._last_cue = np.zeros((2, 2), np.float32)
         self._release_buffer = np.empty((len(_STOP_WEIGHTS), 2), np.float32)
+        self._resume_mix = np.zeros_like(self._last_mix)
+        self._resume_cue = np.zeros_like(self._last_cue)
         self.cross = 0.5
         self.master = 1.0   # pass 28: unity start (was 0.8)
         self._cur = dict(cross=0.5, master=1.0)
@@ -1140,6 +1144,7 @@ class Engine:
             elif action == 'seek':
                 if d['track'] is not None:
                     self._clear_splice(d)
+                    d['_resume'] = None
                     d['position'] = self._snap(d, int(np.clip(value, 0, len(d['track'].audio))))
                     d['cue_preview'] = False
                     d['cue_held'] = False
@@ -1356,6 +1361,7 @@ class Engine:
                     self.preview = [0, duration, [{k: x[k] for k in ('position', 'playing', 'rate', 'sync', 'loop_active')} for x in self.decks], self.cross, target]
                     for deck in self.decks:
                         self._clear_splice(deck)
+                        deck.update(_release=None, _resume=None, _audible=False, _monitored=False)
                     self.decks[source]['position'] = len(self.decks[source]['track'].audio)-duration
                     self.decks[target]['position'] = 0
                     for x in self.decks: x.update(playing=True, rate=1.0, sync=False, loop_active=False, cue_preview=False, cue_held=False, nudge_bend=0.0)
@@ -1377,7 +1383,7 @@ class Engine:
         if self.preview:
             for d, state in zip(self.decks, self.preview[2]):
                 self._clear_splice(d)
-                d.update(_release=None, _audible=False, _monitored=False)
+                d.update(_release=None, _resume=None, _audible=False, _monitored=False)
                 d.update(state)
             self.cross = self.preview[3]
             self._cur['cross'] = self.preview[3]
@@ -1629,6 +1635,28 @@ class Engine:
         if not loop and end >= len(audio): d['playing'] = False
         return block
 
+    def _resume_from_release(self, d, di):
+        # PLAY can arrive in the same batch as STOP, or while its release
+        # is still audible. Restart at the actual last level on each bus.
+        offset = d['_release']
+        level = _STOP_WEIGHTS[max(0, offset-1), 0]
+        np.multiply(self._last_mix[di], level, out=self._resume_mix[di])
+        d['_resume_cue'] = d['_monitored']
+        if d['_resume_cue']:
+            np.multiply(self._last_cue[di], level, out=self._resume_cue[di])
+        d['_release'] = None
+        d['_start_fade'] = 0  # The restart envelope replaces the normal start.
+        d['_resume'] = 0
+
+    def _blend_resume(self, mix, previous, offset):
+        # Both bus contributions are owned arrays, never views of a track.
+        take = min(len(mix), len(_STOP_WEIGHTS)-offset)
+        span = slice(offset, offset+take)
+        tail = self._release_buffer[:take]
+        np.multiply(_STOP_WEIGHTS[span], previous, out=tail)
+        mix[:take] *= _RESUME_WEIGHTS[span]
+        mix[:take] += tail
+
     def render(self, frames, cue=None):
         """Render one block of the master mix. Pass 37: when
         `cue` is a (frames, 2) buffer, it is filled with the
@@ -1670,6 +1698,7 @@ class Engine:
         for di, (d, gain) in enumerate(zip(self.decks, gains)):
             if d['track'] is None or not d['playing']:
                 self._clear_splice(d)
+                d['_resume'] = None
                 offset = d['_release']
                 if offset is not None:
                     n = min(frames, len(_STOP_WEIGHTS) - offset)
@@ -1687,7 +1716,8 @@ class Engine:
                     d['_release'] = offset+n if offset+n < len(_STOP_WEIGHTS) else None
                 d['_audible'] = False
                 continue
-            d['_release'] = None  # restart wins, even within one command batch
+            if d['_release'] is not None:
+                self._resume_from_release(d, di)
             cur = self._deck_cur[di]
             for key in ('volume', 'gain', 'eq_low', 'eq_mid', 'eq_high', 'filter'):
                 cur[key + '_arr'] = _smooth(cur, key, d[key], frames)
@@ -1713,18 +1743,27 @@ class Engine:
                 else:
                     level = (cur['volume_arr'][:n]*cur['gain_arr'][:n])[:,None]
                     deck_mix = block*level
+                resume = d['_resume']
                 d['_monitored'] = cue is not None and di in self.cue_decks
                 if d['_monitored']:
                     cue_mix = block * (gain_const if gain_const is not None
                                        else cur['gain_arr'][:n, None])
+                    if resume is not None and d['_resume_cue']:
+                        self._blend_resume(cue_mix, self._resume_cue[di], resume)
                     cue[:n] += cue_mix
                     self._last_cue[di] = cue_mix[-1]
+                else:
+                    d['_resume_cue'] = False
                 contribution = deck_mix * (gain[:n] if isinstance(gain, np.ndarray)
                                            else gain)
+                if resume is not None:
+                    self._blend_resume(contribution, self._resume_mix[di], resume)
+                    d['_resume'] = resume+n if resume+n < len(_STOP_WEIGHTS) else None
                 out[:n] += contribution
                 self._last_mix[di] = contribution[-1]
                 d['_audible'] = True
             if not d['playing']:
+                d['_resume'] = None
                 d['_audible'] = False
                 self._clear_splice(d)
         if cue is not None:
