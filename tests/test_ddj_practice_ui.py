@@ -66,3 +66,33 @@ def test_practice_window_single_input_no_audio_or_leds(tmp_path, monkeypatch):
     assert [(r['operation'],r['phase']) for r in records] == [
         ('midi.'+k, phase) for k in ('enumerate_inputs','open_input','close_input')
         for phase in ('begin','complete')]
+
+
+def test_journal_write_failure_stops_input_and_cannot_complete(tmp_path, monkeypatch):
+    from ddj_practice import PracticeResult
+    from tools.review_ddj_practice import review
+    import pytest
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    qt = QApplication.instance() or QApplication([])
+    backend = Inputs()
+    evidence = PracticeResult(tmp_path)
+    w = practice_window(backend=backend, evidence=evidence)
+    try:
+        w.timer.stop()
+        w.tick()
+        w.connect_input.click()
+        assert w.midi.connected
+        def fail_write(engine):
+            raise OSError('simulated full disk')
+        monkeypatch.setattr(w.journal._journal, 'drain', fail_write)
+        backend.inject(('note',0,11,127))
+        w.tick()
+        assert not w.midi.connected and not w.engine.decks[0]['playing']
+        assert 'STOP' in w.status.text() and not w.connect_input.isEnabled()
+        assert (tmp_path/'fault.json').is_file()
+    finally:
+        w.close()
+    assert backend.closed == 1 and w._close_complete
+    assert evidence.finish(w, 0) != 0
+    with pytest.raises(ValueError, match='Fault recorded'):
+        review(tmp_path)

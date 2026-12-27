@@ -10,13 +10,23 @@ def main():
         raise SystemExit('No file arguments or automatic connections.')
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
-    from ddj_practice import NoAudio, practice_window
+    from ddj_practice import NoAudio, PracticeResult
     NoAudio().install()
     folder = root / 'artifacts' / 'ddj-practice'
     folder.mkdir(exist_ok=True, parents=True)
     run = Path(tempfile.mkdtemp(prefix='run-', dir=folder))
     os.environ['LOCALAPPDATA'] = str(run)
     print('Practice logs:', run, flush=True)
+    evidence = PracticeResult(run)
+    try:
+        return run_window(evidence)
+    except Exception as error:
+        evidence.fail('Runner error: ' + type(error).__name__)
+        raise
+
+
+def run_window(evidence):
+    from ddj_practice import practice_window
     from app import QApplication, STYLE, DOT_FONT_FAMILY, load_dot_font
     app = QApplication([])
     if load_dot_font():
@@ -24,14 +34,10 @@ def main():
         font.setFamily(DOT_FONT_FAMILY)
         app.setFont(font)
     app.setStyleSheet(STYLE)
-    window = practice_window()
+    window = practice_window(evidence=evidence)
     window.show()
     result = app.exec()
-    if (not window._close_complete or window.midi._faulted or window.midi.error
-            or window.device_journal.failure or window.stream is not None
-            or window.cue_stream is not None or NoAudio.modules.intersection(sys.modules)):
-        return 1
-    return result
+    return evidence.finish(window, result)
 
 
 if __name__ == '__main__':

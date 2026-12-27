@@ -3,6 +3,8 @@ from collections import deque
 from dataclasses import replace
 import importlib.abc
 import json
+import os
+import threading
 import re
 import sys
 import time
@@ -19,6 +21,68 @@ class NoAudio(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] in self.modules:
             raise ImportError('Audio backend forbidden during DDJ practice: ' + fullname)
+
+
+class PracticeResult:
+    """A fresh run is incomplete until a clean, closed session is recorded."""
+    def __init__(self, directory):
+        self.directory = directory
+        self.failure = ''
+
+    @staticmethod
+    def _write(path, **data):
+        with path.open('x', encoding='utf8') as file:
+            json.dump(data, file)
+            file.flush()
+            os.fsync(file.fileno())
+
+    def fail(self, reason):
+        if not self.failure:
+            self.failure = reason
+            try:
+                self._write(self.directory/'fault.json', reason=reason, pid=os.getpid())
+            except OSError:
+                # Even disk failure cannot enable a success receipt or prevent teardown.
+                self.failure += ' (fault log unavailable)'
+        return 1
+
+    def finish(self, window, result):
+        midi = window.midi
+        if (result != 0 or self.failure or midi.error or midi._faulted
+                or not midi.opened or midi.connected or not midi._closed or midi.pending
+                or not window._close_complete or not window.trace.closed
+                or not window.journal.file.closed or window.device_journal.failure
+                or window.stream is not None or window.cue_stream is not None
+                or NoAudio.modules.intersection(sys.modules)):
+            return self.fail(midi.error or 'Incomplete or failed practice run')
+        try:
+            temp = self.directory/'complete.tmp'
+            self._write(temp, status='closed', pid=os.getpid(), inputs=midi.count,
+                        events=len(window.journal.history))
+            temp.replace(self.directory/'complete.json')
+        except OSError:
+            return self.fail('Could not save completion record')
+        return 0
+
+
+class PracticeJournal:
+    """Latch a failed write at its source, even if a later UI status replaces it."""
+    def __init__(self, journal, midi):
+        self._journal = journal
+        self._midi = midi
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self._journal, name)
+
+    def drain(self, engine):
+        if self.failed:
+            return
+        try:
+            self._journal.drain(engine)
+        except (OSError, ValueError):
+            self.failed = True
+            self._midi.stop_with_error('Journal error / 演奏記録エラー')
 
 
 def unique_input(names):
@@ -77,7 +141,7 @@ class SilentClock:
         e.frame = target
 
 
-def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
+def make_controller(window, trace, *, backend=None, now=time.monotonic_ns, evidence=None):
     """Use the production translator, command handlers and journal. One attempt."""
     from midi_input import MidiController, translate
 
@@ -87,7 +151,8 @@ def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
         def __init__(self):
             super().__init__(window, backend=backend, journal=window.device_journal)
             self.clock = SilentClock(window.engine, now())
-            self.attempted = False
+            self.attempted = self.opened = False
+            self._clock_lock = threading.Lock()
             self.pending = deque(maxlen=2048)
             self.count = self.mapped = 0
             self.error = ''
@@ -99,15 +164,27 @@ def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
                 return
             self.attempted = True
             super().connect()
+            self.opened = self.connected
+            if not self.opened:
+                self.stop_with_error('MIDI connection failed / 入力接続失敗')
+
+        def stop_with_error(self, reason):
+            # GUI thread only. Preserve the first cause, including during close.
+            self.error = self.error or reason
+            if evidence is not None:
+                evidence.fail(self.error)
+            if self.connected:
+                self.disconnect()
 
         def route(self, message, generation=None):
             # The MIDI thread only enqueues scalars. No widget, engine or file I/O.
-            if self.error or not self.connected or generation != self._generation:
-                return
-            if len(self.pending) >= self.pending.maxlen:
-                self.error = 'MIDI queue full / 入力過多'
-                return
-            self.pending.append((now(), generation, message))
+            with self._clock_lock:
+                if self.error or not self.connected or generation != self._generation:
+                    return
+                if len(self.pending) >= self.pending.maxlen:
+                    self.error = 'MIDI queue full / 入力過多'
+                    return
+                self.pending.append((now(), generation, message))
 
         def pump(self):
             engine = window.engine
@@ -135,20 +212,26 @@ def make_controller(window, trace, *, backend=None, now=time.monotonic_ns):
                     trace.write(json.dumps(dict(seq=self.count, offset_ns=received-self.clock.origin,
                                                wait_ms=wait, frame=engine.frame,
                                                message=msg, intent=intent))+'\n')
-                if not self.pending:
-                    self.clock.advance(now())
+                # Never advance past a timestamp being enqueued by the callback.
+                with self._clock_lock:
+                    idle_time = None if self.pending else now()
+                if idle_time is not None:
+                    self.clock.advance(idle_time)
                 trace.flush()
             except Exception as exc:
-                self.error = type(exc).__name__ + ' / 入力記録エラー'
-            if self.error and self.connected:
-                self.disconnect()
+                self.error = self.error or type(exc).__name__ + ' / 入力記録エラー'
+            if self.error:
+                self.stop_with_error(self.error)
 
         def disconnect(self):
-            discarded = len(self.pending)
             super().disconnect()
-            if discarded:
-                self.error = self.error or 'Unprocessed input at disconnect / 切断時に未処理の入力あり'
-            self.pending.clear()
+            with self._clock_lock:
+                discarded = len(self.pending)
+                self.pending.clear()
+            if self.error or discarded:
+                self.stop_with_error('Unprocessed input at disconnect / 切断時に未処理の入力あり')
+            elif self._faulted or (self.journal is not None and self.journal.failure):
+                self.stop_with_error('MIDI close or device journal error')
             for i, deck in enumerate(window.engine.decks):
                 if deck['playing']:
                     window.engine.command('play', i, False)
@@ -174,7 +257,7 @@ def load_demo(window):
     window.engine.apply_pending()
 
 
-def practice_window(*, backend=None, now=time.monotonic_ns):
+def practice_window(*, backend=None, now=time.monotonic_ns, evidence=None):
     """Reuse the regular Window, mixer, set list, waveform, cue logic and pads."""
     from app import Window, QLabel, QPushButton
 
@@ -188,7 +271,8 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
             # The default controller has never connected. Replace it before use.
             self.midi.close()
             self.trace = (self.data_dir/'ddj-input.jsonl').open('x', encoding='utf8')
-            self.midi = make_controller(self, self.trace, backend=backend, now=now)
+            self.midi = make_controller(self, self.trace, backend=backend, now=now, evidence=evidence)
+            self.journal = PracticeJournal(self.journal, self.midi)
             self.utility_bar.hide()
             if hasattr(self, 'editor_button'):
                 self.editor_button.hide()
@@ -268,16 +352,21 @@ def practice_window(*, backend=None, now=time.monotonic_ns):
                 self.midi.pump()
             super().tick()
             if self._practice_ready:
-                if self.status.text().startswith('Autosave error:'):
-                    self.midi.error = 'Journal error'
-                    if self.midi.connected:
-                        self.stop_input()
                 self.update_badge()
 
         def closeEvent(self, event):
-            super().closeEvent(event)
+            try:
+                super().closeEvent(event)
+            except OSError:
+                self.midi.stop_with_error('Session close error')
+                if not self.midi._closed:
+                    raise
+                event.accept()
             if event.isAccepted() and self._practice_ready:
-                self.trace.close()
+                try:
+                    self.trace.close()
+                except OSError:
+                    self.midi.stop_with_error('Trace close error')
                 self._practice_ready = False
 
     return PracticeWindow()

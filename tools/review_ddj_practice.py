@@ -17,12 +17,17 @@ def read(path):
 
 
 def review(run):
-    folder = Path(run) / 'MixCraftDJStudio'
+    run = Path(run)
+    check(not (run/'fault.json').exists(), 'Fault recorded in fault.json')
+    check((run/'complete.json').is_file(), 'Missing completion record')
+    receipt = json.loads((run/'complete.json').read_text(encoding='utf8'))
+    check(isinstance(receipt, dict) and receipt.get('status') == 'closed', 'Invalid completion record')
+    folder = run / 'MixCraftDJStudio'
     phases = read(folder/'device-lifecycle.jsonl')
     expected = ['midi.import','midi.enumerate_inputs','midi.open_input','midi.close_input']
     check([p['operation'] for p in phases] == [op for op in expected for _ in range(2)],
           'Missing, repeated or forbidden device operation')
-    check(len({p['pid'] for p in phases}) == 1, 'Multiple processes')
+    check({p['pid'] for p in phases} == {receipt['pid']}, 'Inconsistent process ID')
     check(len({p['token'] for p in phases}) == 4, 'Reused operation token')
     for a,b in zip(phases[::2], phases[1::2]):
         check(a['phase']=='begin' and b['phase']=='complete' and a['token']==b['token'],
@@ -30,10 +35,11 @@ def review(run):
     check('ddj-rb' in phases[4]['port'].lower() and phases[4]['port']==phases[-1]['port'],
           'Wrong input or uncertain close')
     traces = read(folder/'ddj-input.jsonl')
-    check(traces,'No input received')
+    check(traces and len(traces)==receipt['inputs'], 'Missing or inconsistent input trace')
     files = list((folder/'sessions').glob('*.jsonl'))
     check(len(files)==1,'Expected a single journal')
     events = read(files[0])
+    check(len(events)==receipt['events'], 'Inconsistent journal length')
     check(events and all(a['frame']<=b['frame'] for a,b in zip(events, events[1:])),
           'Invalid performance clock')
     gestures, waits = Counter(), []

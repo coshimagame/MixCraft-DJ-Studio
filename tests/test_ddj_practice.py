@@ -39,14 +39,14 @@ class Inputs(FakeBackend):
         pytest.fail('LED feedback forbidden')
 
 
-def rig():
+def rig(evidence=None):
     w = FakeWindow()
     w.device_journal = None
     load_both(w)
     backend = Inputs()
     trace = StringIO()
     ms = [0]
-    controller = dp.make_controller(w, trace, backend=backend, now=lambda: ms[0]*10**6)
+    controller = dp.make_controller(w, trace, backend=backend, now=lambda: ms[0]*10**6, evidence=evidence)
     return w, backend, trace, ms, controller
 
 
@@ -181,12 +181,27 @@ def test_input_probe_releases_without_constructing_midiout(monkeypatch, failure)
     assert calls == ["ports","delete"]
 
 
+def finish_run(w, m, trace, j, evidence, code=0):
+    w.midi, w.trace, w.journal, w.device_journal = m, trace, j, m.journal
+    w.stream = w.cue_stream = None
+    m.close()
+    j.drain(w.engine)
+    j.file.close()
+    if not trace.closed:
+        (evidence.directory/'MixCraftDJStudio'/'ddj-input.jsonl').write_text(
+            trace.getvalue(), encoding='utf8')
+        trace.close()
+    w._close_complete = True
+    return evidence.finish(w, code)
+
+
 def test_review_rejects_mixed_sessions_and_missing_actions(tmp_path):
     from tools.review_ddj_practice import review
     from device_journal import DeviceJournal
     from engine import Journal
     folder = tmp_path/'MixCraftDJStudio'
-    w,b,trace,ms,m = rig()
+    evidence = dp.PracticeResult(tmp_path)
+    w,b,trace,ms,m = rig(evidence)
     m.journal = DeviceJournal(folder)
     m.journal.run('midi.import', lambda: b)
     j = Journal(folder/'sessions'/'single.jsonl')
@@ -196,9 +211,7 @@ def test_review_rejects_mixed_sessions_and_missing_actions(tmp_path):
         b.inject(packet)
     m.pump()
     m.disconnect()
-    j.drain(w.engine)
-    j.file.close()
-    (folder/'ddj-input.jsonl').write_text(trace.getvalue(),encoding='utf8')
+    assert finish_run(w,m,trace,j,evidence) == 0
     report = review(tmp_path)
     assert report['mapped']=={'play':1, 'knob':1, 'cross':1}
     assert 'jog_top' in report['missing']
@@ -209,3 +222,76 @@ def test_review_rejects_mixed_sessions_and_missing_actions(tmp_path):
     m.journal.run('audio.import', lambda: None)
     with pytest.raises(ValueError, match='forbidden'):
         review(tmp_path)
+
+
+@pytest.mark.parametrize('fault', ['none', 'ambiguous', 'overflow', 'trace', 'journal',
+                                  'backlog', 'aborted', 'no_attempt', 'no_receipt'])
+def test_run_outcome_cannot_hide_input_faults(tmp_path, fault, monkeypatch):
+    from device_journal import DeviceJournal
+    from engine import Journal
+    from tools.review_ddj_practice import review
+    folder = tmp_path/'MixCraftDJStudio'
+    evidence = dp.PracticeResult(tmp_path)
+    w, b, trace, ms, m = rig(evidence)
+    m.journal = DeviceJournal(folder)
+    m.journal.run('midi.import', lambda: b)
+    j = dp.PracticeJournal(Journal(folder/'sessions'/'single.jsonl'), m)
+    if fault == 'ambiguous':
+        b.names = ['DDJ-RB', 'DDJ-RB 2']
+    if fault != 'no_attempt':
+        m.connect()
+    if fault == 'ambiguous':
+        assert m.error and not m.connected and b.opened == 0
+    elif fault != 'no_attempt':
+        w.load_cursor_row = lambda deck: w.engine.command('load', deck, w.engine.decks[0]['track'])
+        for msg in [('note',0,11,127), ('note',0,12,127), ('note',0,12,0),
+                    ('cc',0,34,126), ('cc',0,33,125), ('cc',0,15,50),
+                    ('cc',0,19,42), ('cc',6,31,57), ('cc',6,64,2), ('note',6,71,127)]:
+            ms[0] += 10
+            b.inject(msg)
+        m.pump()
+        j.drain(w.engine)
+        assert m.mapped == 10 and not m.error
+        if fault == 'trace':
+            trace.close()
+        if fault == 'journal':
+            def disk_full(engine):
+                raise OSError('disk full')
+            monkeypatch.setattr(j._journal, 'drain', disk_full)
+        if fault == 'no_receipt':
+            (tmp_path/'complete.tmp').mkdir()
+        if fault in ('overflow', 'trace', 'journal', 'backlog'):
+            for _ in range(3000 if fault == 'overflow' else 1):
+                b.inject(('cc',0,19,63))
+            if fault != 'backlog':
+                m.pump()
+                j.drain(w.engine)
+        m.disconnect()
+        assert b.closed == 1
+    if fault in ('ambiguous','overflow','trace','journal','backlog'):
+        marker = json.loads((tmp_path/'fault.json').read_text(encoding='utf8'))
+        assert marker['reason'] == m.error != ''
+    result = finish_run(w, m, trace, j, evidence, int(fault == 'aborted'))
+    if fault != 'none':
+        assert result != 0 and not (tmp_path/'complete.json').exists()
+        with pytest.raises(ValueError, match='Fault recorded'):
+            review(tmp_path)
+        return
+    assert result == 0 and review(tmp_path)['missing'] == []
+    receipt = tmp_path/'complete.json'
+    receipt.rename(tmp_path/'simulated_crash.tmp')
+    with pytest.raises(ValueError, match='Missing completion'):
+        review(tmp_path)
+    (tmp_path/'simulated_crash.tmp').rename(receipt)
+    evidence.fail('late failure')
+    with pytest.raises(ValueError, match='Fault recorded'):
+        review(tmp_path)
+
+
+def test_unwritable_fault_marker_never_implies_success(tmp_path):
+    from tools.review_ddj_practice import review
+    evidence = dp.PracticeResult(tmp_path/'unavailable')
+    assert evidence.fail('fault') != 0
+    assert 'unavailable' in evidence.failure
+    with pytest.raises(ValueError, match='Missing completion'):
+        review(evidence.directory)
